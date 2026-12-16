@@ -4,55 +4,88 @@
 # i) hierarchically gmap input sequences to included genomes, starting from reference,
 # ii) queries PHG haplotypes to obtain precomputed matches in other included genomes
 # Returns 1-based reference-based coordinates of matched sequence
+# 
+# With --kmer-presorting, gmap hierarchically scans genomes sorted by k-mer similarity to each query,
+# meaning that the reference genome is not always visited first. 
 #
 # J Sarria, B Contreras-Moreira
 # Copyright [2024-26] Estacion Experimental de Aula Dei-CSIC
 
+import argparse
+import subprocess
+import os
+from pathlib import Path
+import functools
+import sys
+import re
+import tempfile
+import uuid
+import time
+import yaml
+from version import __version__ , __versiondate__
+
 # %%
 
-# ==========================================================
 # GLOBAL VARIABLES
-# ==========================================================
-MINIMAP2_N_DEFAULT = 20
-# Default number of secondary alignments for minimap2
-# This is actually used for minimap2 sam building (anno genes on Morex) that anchorwave needs
-# to build the graph. Keeping it also for aligning to ranges.
 PADDING_PERCENT_DEFAULT = 0.05
-MIN_PADDING_DEFAULT = 1000
+MIN_PADDING_DEFAULT = 1000 # padding when cutting range sequences for alignment with -add_ranges, in bp
+#cached funtions
+CACHE_SIZE = 100
+# --kmer-presorting
+KMER_SIZE_DEFAULT = 31       # k-mer size and min MEM length, ropebwt3 mem -l (fixed)
+KMER_STEP_DEFAULT = 1        # step between consecutive query k-mers (kmer mode)
+KMER_MODE_DEFAULT = 'mem'    # mem: bp covered by MEMs of whole query
+KMER_MAX_HITS_DEFAULT = 500  # ropebwt3 mem -p; k-mers with more hits ignored as repetitive
+MAX_PATHS_DEFAULT = 5        # gmap -n, max alignments (copies) reported per query and genome
+MAXRANGEHITS = MAX_PATHS_DEFAULT # num 2ary alignments for minimap2/gmap for local range alignments
+
+@functools.lru_cache(maxsize=CACHE_SIZE)
+def cached_grep(grep_path, key, path):
+    """Runs `grep -F key path` (fixed string) and returns the matching lines as a tuple, empty if there is none
+    or grep fails. Repeated calls with the same arguments return the cached result."""
+    result = subprocess.run(f"{grep_path} -F {key} {path}", shell=True, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return tuple(result.stdout.splitlines())
+
+@functools.lru_cache(maxsize=CACHE_SIZE)
+def cached_bedtools_intersect(command, interval):
+    """Runs a `bedtools intersect ... -b stdin` command with interval (chrom<TAB>start<TAB>end) as
+    input and returns the output lines as a tuple. Repeated calls with the same command and
+    interval return the cached result. Raises CalledProcessError if bedtools fails."""
+    result = subprocess.run(command, shell=True, check=True, text=True, input=interval,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return tuple(result.stdout.splitlines())
 
 def parse_fasta_file(fasta, verbose=False):
     """Takes a FASTA filename and parses sequence names before 1st space.
     Returns: i) list of sequence names in input order, 
-    ii) dictionary with sequence names as keys"""
+    ii) dictionary with sequence names as keys and sequences (without whitespace) as values"""
 
     if verbose == True:
-        print("# INFO(parse_fasta_names) parsing FASTA file:", fasta)
+        print("# INFO(parse_fasta_file) parsing FASTA file:", fasta)
 
     names = []
-    sequences = {}
+    lines = {}  # lines of each sequence, joined once at the end
     name = ''
 
     try:
-        file = open(fasta)
+        with open(fasta) as file:
+            for line in file:
+                if line.startswith('>'):
+                    seq_name_match = re.search(r"^>(\S+)", line)
+                    if seq_name_match:
+                        name = seq_name_match.group(1)
+                        names.append(name)
+                        lines.setdefault(name, [])
+                    else:
+                        print("# ERROR(parse_fasta_file): cannot parse header:", line.strip())
+                else:
+                    lines.setdefault(name, []).append(line.strip())
     except OSError as error:
-        print("# ERROR(parse_fasta_names): cannot open/read file:", fasta, error)
+        print("# ERROR(parse_fasta_file): cannot open/read file:", fasta, error)
         return [],{}
 
-    for line in file:
-        header = re.search(r"^>", line)
-        if header:
-            seq_name_match = re.search(r"^>(\S+)", line)
-            if seq_name_match:
-                name = seq_name_match.group(1)
-                names.append(name)
-            else:
-                print("# ERROR(parse_fasta_names): cannot parse header:", header)
-        else:
-            if name in sequences:
-                sequences[name] = sequences[name] + line
-            else:
-                sequences[name] = line
-                
+    sequences = {n: ''.join(l) for n, l in lines.items()}
     return names, sequences
 
 
@@ -105,7 +138,7 @@ def write_temp_fasta_file(names, seqs, prefix_string="temp",
 
 # %%
 def valid_matches(gff_file, genome_name, query_sequences, min_identity, min_coverage, verbose=False):
-    """Checks if GFF3 contains gene & mRNA features with required identity and coverage.
+    """Checks if GMAP-output GFF3 contains gene & mRNA features with required identity and coverage.
     Assumes 1st match is best, but counts all matches satisfying identity and coverage.
     Returns dictionary of lists with sequence names as 1ary key and the following 2ary keys:
     i) genome (string),
@@ -236,40 +269,50 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
                              sequence, agc_ranges, ranked_genomes=None, 
                              aligner_tool='gmap', minimap_path='minimap2', 
                              min_identity=0.0,
+                             temp_path='/tmp/',
                              verbose=False):
     """
     Calls agc to cut genome fragments corresponding to list of ranges in appropriate agc format.
     Then aligns input sequence to these ranges using either GMAP (pairwise) or Minimap2 (splice).
     If aligner_tool is GMAP and min_identity > 0, ranges below this identity are filtered out.
-    Returns alignment-corrected ranges in CSV string.
+    Returns 
+    i) alignment-corrected ranges in CSV string.
+    ii) list with range strings
+    iii) list with range sequences
     """
 
     aligned_ranges  = []
     range_seqnames  = []
     range_sequences = {}
     name = ''
-    seq  = ''
 
     if verbose:
         print(f"# INFO(align_sequence_to_ranges): agc_ranges: {agc_ranges} using {aligner_tool}")
 
-    # --- Step 1: Cut sequences from AGC database and save in dictionary ---
-    command = f"{agc_path} getctg -p {agc_db_path} {' '.join(agc_ranges)}"
+    # --- Step 1: Cut sequences from AGC database and save in temp file ---
+    # agc is called on chunks of ranges: repetitive queries can overlap thousands of ranges and a
+    # single command would exceed the OS limit for one argument (Errno 7, Argument list too long)
+    agc_chunk = 500
     try:
-        result = subprocess.run(command,
-                                shell=True, check=True, text=True, 
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)
+        agc_stdout = ''
+        for c in range(0, len(agc_ranges), agc_chunk):
+            command = f"{agc_path} getctg -p {agc_db_path} {' '.join(agc_ranges[c:c + agc_chunk])}"
+            result = subprocess.run(command,
+                                    shell=True, check=True, text=True,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            agc_stdout += result.stdout
 
-        for line in result.stdout.splitlines():
-            header = re.search(r"^>", line)
-            if header:
+        range_lines = {}
+        for line in agc_stdout.splitlines():
+            if line.startswith('>'):
                 name = line.replace('>','')
                 name = name.replace(' ','_')
                 range_seqnames.append(name)
-                range_sequences[name] = ''
+                range_lines[name] = []
             else:
-                range_sequences[name] = range_sequences[name] + line    
+                range_lines[name].append(line)
+        range_sequences = {n: ''.join(l) for n, l in range_lines.items()}
 
     except subprocess.CalledProcessError as e:
         print(f'# ERROR(align_sequence_to_ranges): agc failed, return unchecked ranges')
@@ -307,11 +350,12 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
         return kept
 
     def align_single_range_minimap(seqname, query_temp_file_name):
-        ref_temp_file_name = write_temp_fasta_file([seqname], {seqname:range_sequences[seqname]})
+        ref_temp_file_name = write_temp_fasta_file([seqname], {seqname:range_sequences[seqname]},
+                                                   temp_path=temp_path)
         range_results = []
         seen_ranges = set()
 
-        command = [minimap_path, "-ax", "splice", "-N", str(MINIMAP2_N_DEFAULT), ref_temp_file_name, query_temp_file_name]
+        command = [minimap_path, "-ax", "splice", "-N", str(MAXRANGEHITS), ref_temp_file_name, query_temp_file_name]
         try:
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
 
@@ -402,9 +446,12 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
 
         temp_file_name = write_temp_fasta_file([seqname,'query'],
                                                {seqname:range_sequences[seqname], 
-                                                'query':sequence})
+                                                'query':sequence},
+                                               temp_path=temp_path)
 
-        command = f"cat {temp_file_name} | {gmap_path} -t 1 -n 1 -2"
+        # empty range sequences are skipped before this call (see Step 2 loop): gmap -2 aborts on them
+        # Avoid storaging GMAP error logs that eventually are big in size...
+        command = f"cat {temp_file_name} | {gmap_path} -t 1 -n {MAXRANGEHITS} -2"
         try:
             result = subprocess.run(command,
                                     shell=True, check=False, text=True,
@@ -483,20 +530,28 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
             os.remove(temp_file_name)
 
         return []
-    
+
     def reverse_complement(seq):
-        complement = str.maketrans('ACGTacgt', 'TGCAtgca')
-        return seq.translate(complement)[::-1]  
+            complement = str.maketrans('ACGTacgt', 'TGCAtgca')
+            return seq.translate(complement)[::-1]  
 
     # --- Step 2: Align using selected tool ---
     if aligner_tool in ('minimap', 'both'):
-        query_temp_file_name = write_temp_fasta_file(['query'], {'query':sequence})
+        query_temp_file_name = write_temp_fasta_file(['query'], {'query':sequence}, temp_path=temp_path)
     else:
         query_temp_file_name = ''
 
     for seqname in range_seqnames:
         minimap_ranges = []
         gmap_ranges = []
+
+        # agc returns an empty sequence when the range starts past the end of the contig, which
+        # happens when a genome's .h.bed has blocks beyond its assembly dimensions, near chr  ends). 
+        # Avoid storaging GMAP error logs that eventually are big in size...
+        if not range_sequences[seqname]:
+            if verbose:
+                print(f"# WARN(align_sequence_to_ranges): empty agc sequence for {seqname}, range beyond contig end, skipped")
+            continue
 
         if aligner_tool in ('minimap', 'both'):
             minimap_ranges = align_single_range_minimap(seqname, query_temp_file_name)
@@ -536,36 +591,37 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
     if ranked_genomes:
         aligned_ranges.sort(key=lambda x: get_rank(x, ranked_genomes))
 
+
     # --- Step 3: cut sequence of aligned ranges and reverse if neg strand ---
     ranges = []
     range_seqs = {}
-    for range in aligned_ranges:
-        parsed = parse_graph_range_string(range)
+    for r in aligned_ranges:
+        parsed = parse_graph_range_string(r)
         if not parsed:
             continue
-
+    
         command = f"{agc_path} getctg -p {agc_db_path} {parsed['chrom']}@{parsed['genome']}:{parsed['start']}-{parsed['end']}"
         try:
             result = subprocess.run(command,
                                     shell=True, check=True, text=True, 
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
-
+    
             seq_lines = []
             for line in result.stdout.splitlines():
                 if not line.startswith('>'):
                     seq_lines.append(line.strip())
             seq_str = ''.join(seq_lines)
-
+    
             if parsed['strand'] == '-':
                 seq_str = reverse_complement(seq_str)
-
-            range_seqs[range] = seq_str
-            ranges.append(range)
-
+    
+            range_seqs[r] = seq_str
+            ranges.append(r)
+    
         except subprocess.CalledProcessError as e:
             print(f'# ERROR(align_sequence_to_ranges): agc failed for {range}, skipping this range')
-
+    
     return ";".join(aligned_ranges), ranges, range_seqs
 
 
@@ -617,36 +673,61 @@ def filter_nested_agc_ranges(agc_ranges):
     return filtered if filtered else agc_ranges
 
 
-# %%
-def get_overlap_ranges_reference(gmap_match,hapIDranges,genomes,bed_folder_path,
-                                coverage=0.75,
-                                mult_mappings='No',
-                                all_graph_matches=False,
-                                aligner_tool='gmap',
-                                bedtools_path='bedtools',grep_path='grep',
-                                agc_path='agc', agc_db_path='', 
-                                gmap_path='gmap', minimap_path='minimap',
-                                fasta_prefix='', fasta_path='/tmp/',
-                                ranked_genomes=None,
-                                min_identity=0.0,
-                                verbose=False):
+def hapID_genomes(hapIDranges_lines, genomes):
+    """Takes lines of hapIDranges (ref_chr, ref_start, ref_end, then one <hapID> or . per genome).
+    Returns dictionary with hapIDs as keys and sets of genomes carrying them as values."""
+    keys = {}
+    for line in hapIDranges_lines:
+        feature = line.rstrip('\n').split("\t")
+        for c in range(0, len(genomes)):
+            k = feature[c+3]
+            if k != ".":
+                keys.setdefault(k[1:-1], set()).add(genomes[c])  # remove <>
 
-    """Retrieves PHG keys for ranges overlapping gmap match in reference genome.
-    Passed coverage is used to intersect ranges and match. Overlap does not consider strandness. 
-    Note: agc & gmap only used when all_graph_matches=True to confirm range matches.
+    return keys
+
+
+def padded_agc_ranges(keys, bed_folder_path, grep_path='grep'):
+    """Takes dictionary of hapIDs and genomes (see hapID_genomes) and looks up the blocks of each
+    hapID in <genome>.h.bed. Blocks are padded (PADDING_PERCENT_DEFAULT, min MIN_PADDING_DEFAULT bp)
+    so that queries longer than short blocks (e.g. UTRs) are not clipped at block ends.
+    Returns sorted list of non-nested agc ranges like chr4H@Du_Li_Huang:605310496-605441755."""
+    agc_ranges = set()
+    for k in keys:
+        for genome in keys[k]:
+            for b in cached_grep(grep_path, k, f"{bed_folder_path}/{genome}.h.bed"):
+                bed_data = b.split("\t")
+                if len(bed_data) > 4:
+                    bstart = int(bed_data[1])
+                    bend = int(bed_data[2])
+                    padding = max(int((bend - bstart) * PADDING_PERCENT_DEFAULT), MIN_PADDING_DEFAULT)
+                    agc_ranges.add(f'{bed_data[0]}@{genome}:{max(0, bstart - padding)}-{bend + padding}')
+    
+    return filter_nested_agc_ranges(sorted(agc_ranges))
+
+
+def get_overlap_ranges(gmap_match, hapIDranges, genomes, bed_folder_path, reference_name,
+                       coverage=0.75, mult_mappings='No',
+                       aligner_tool='gmap',
+                       bedtools_path='bedtools', grep_path='grep',
+                       agc_path='agc', agc_db_path='',
+                       gmap_path='gmap', minimap_path='minimap',
+                       ranked_genomes=None,
+                       min_identity=0.0,
+                       fasta_prefix='',
+                       temp_path='/tmp/',
+                       verbose=False):
+    """Retrieves PHG keys for ranges overlapping gmap match, in the reference (hapIDranges) or in
+    other pangenome assembly (<genome>.h.bed, sorted ranges extracted from PHG .h.vcf.gz files).
+    Passed coverage is used to intersect ranges and match. Overlap does not consider strandness.
+    With aligner_tool (--add_ranges), or when the match overlaps several ranges, the query is
+    aligned to the haplotypes of each overlapping range (agc + gmap/minimap2) and the range with
+    most aligned hits (or widest if tied) is chosen.
     Returns: string with matched coords in TSV format.
     Column order in TSV: ref_chr, ref_start, ref_end, ref_strand (. if absent in ref), 
     match_genome, match_chr, match_start, match_end, match_strand, 
     match_identity,match_coverage,other_matches (Yes/No),graph_ranges.
-    Note: when fasta_prefix is not empty the last item in graph_ranges is a temporary FASTA path with range sequences"""
-
-    keys = {}   # Allows storing multiple keys 
-    match_tsv = ''
-    all_ranges = '.'
-    best_match = None
-    best_num_ranges = 0
-    best_ref_coords = None
-    best_range_width = 0
+    Note: when fasta_prefix is not empty the last item in graph_ranges is a temporary FASTA path with range sequences."""
 
     chrom = gmap_match['chrom']
     genome = gmap_match['genome']
@@ -656,149 +737,120 @@ def get_overlap_ranges_reference(gmap_match,hapIDranges,genomes,bed_folder_path,
     ident = gmap_match['ident']
     cover = gmap_match['cover']
 
-    if verbose == True:
-        print(f"# Checking match for {chrom}:{start}-{end} within reference")
-
-    # Clean up path to avoid double slashes
+    is_reference = (genome == reference_name)
     bed_folder_path = bed_folder_path.rstrip('/')
+    bedfile = hapIDranges if is_reference else f"{bed_folder_path}/{genome}.h.bed"
 
-    # prepare bedtools intersect command to find overlapping range, no strand check,
-    # assume input coords are sorted to avoid getBin errors with chroms > 512MB,
-    # see https://bedtools.readthedocs.io/en/latest
-    command = f"{bedtools_path} intersect -a {hapIDranges} -b stdin -nonamecheck -e -F {coverage} -f {coverage} -sorted"             
+    if verbose == True:
+        print(f"# Checking match for {chrom}:{start}-{end} at {bedfile}")
 
-    # BED-format interval of gmap match
+    no_ref_tsv = f'.\t.\t.\t.\t{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t'
+    match_tsv = ''
+    best_match = ''
+    best_num_ranges = 0
+    best_ref_coords = None
+    best_range_width = 0
+
+    # bedtools intersect to find overlapping ranges, no strand check, assume input coords are
+    # sorted to avoid getBin errors with chroms > 512MB, see https://bedtools.readthedocs.io/en/latest
+    # and https://github.com/arq5x/bedtools2/issues/679. Lines of a .h.bed look like this:
+    # chr1H	975076	975705	+	3e9613a95...	HOR_13942	chr1H	76744	77373	35451ad1b6...
+    command = f"{bedtools_path} intersect -a {bedfile} -b stdin -nonamecheck -e -F {coverage} -f {coverage} -sorted"
     match_interval = f'{chrom}\t{start}\t{end}'
 
-    # actually run the bedtools command   
     try:
-        result = subprocess.run(command,
-                                shell=True,check=True,text=True,input=match_interval,
-                                stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                        
-        intersections = result.stdout.splitlines()
+        intersections = cached_bedtools_intersect(command, match_interval)
         if verbose == True:
-            print(f"# INFO(get_overlap_ranges_reference): {result.stdout}")
+            print(f"# INFO(get_overlap_ranges): {chr(10).join(intersections)}")
 
-        if(len(intersections) == 0):
-            match_tsv = f'.\t.\t.\t.\t{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t'
-            return match_tsv + all_ranges
+        if len(intersections) == 0:
+            return no_ref_tsv + '.'
 
         elif len(intersections) > 1:
-            print(f"# WARN(get_overlap_ranges_reference): several overlaps. Checking ranges (even if you didn't ask for) to pick most accurate reference coords.")
+            print(f"# WARN(get_overlap_ranges): several overlaps, checking ranges to pick most accurate reference coords.")
 
-        # Only evaluate when: (1) add_ranges requested OR (2) multiple intersections to choose between
-        should_evaluate = aligner_tool or len(intersections) > 1
-        
-        # If only 1 intersection and no add_ranges, just use it without evaluation
-        if not should_evaluate and len(intersections) == 1:
-            feature = str(intersections[0]).split("\t")
-            feature[-1] = feature[-1].strip()
-            ref_chr = feature[0]
-            ref_start = int(feature[1])
-            ref_end = int(feature[2])
-            best_ref_coords = (ref_chr, ref_start, ref_end)
-            best_match = ""
-        else:
-            # Evaluate each bedtools result to pick the best one
-            for intersection_idx, feature_str in enumerate(intersections):
-                feature = str(feature_str).split("\t")
-                feature[-1] = feature[-1].strip()
-                ref_chr = feature[0]
-                ref_start = int(feature[1])
-                ref_end = int(feature[2])
-                range_width = ref_end - ref_start
-                
-                # Extract keys from this intersection
-                keys_for_this = {}
-                for c in range(0, len(genomes)):
-                    k = feature[c+3]
-                    if k == ".":
-                        continue
-                    else:
-                        clean_k = k[1:-1]  # remove <>
-                        if clean_k not in keys_for_this:
-                            keys_for_this[clean_k] = set()
-                        keys_for_this[clean_k].add(genomes[c])
-                
-                # Retrieve ranges for this intersection
-                agc_ranges = []
-                for k in keys_for_this:
-                    for gen in keys_for_this[k]:
-                        range_bedfile = f"{bed_folder_path}/{gen}.h.bed"
-                        command = f"{grep_path} {k} {range_bedfile}"
-                        try:
-                            result = subprocess.run(command,
-                                    shell=True, check=True, text=True,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE)
-                            for b in result.stdout.splitlines():
-                                bed_data = b.split("\t")
-                                if len(bed_data) > 4:
-                                    bstart = int(bed_data[1])
-                                    bend = int(bed_data[2])
-                                    block_length = bend - bstart
-                                    padding = int(block_length * PADDING_PERCENT_DEFAULT)
-                                    padding = max(padding, MIN_PADDING_DEFAULT)
-                                    padded_start = max(0, bstart - padding)
-                                    padded_end = bend + padding
-                                    agc_range = f'{bed_data[0]}@{gen}:{padded_start}-{padded_end}'
-                                    agc_ranges.append(agc_range)
-                        except subprocess.CalledProcessError:
-                            pass
-                
-                # Evaluate this intersection
-                if agc_ranges:
-                    agc_ranges = list(set(agc_ranges))
-                    agc_ranges = filter_nested_agc_ranges(agc_ranges)
-                    # Always use gmap for evaluation, regardless of add_ranges setting
-                    eval_aligner_tool = aligner_tool if aligner_tool else 'gmap'
-                    aligned_ranges, ranges, range_seqs = align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
-                                                                    gmap_match['sequence'], agc_ranges,
-                                                                    ranked_genomes=ranked_genomes,
-                                                                    aligner_tool=eval_aligner_tool,
-                                                                    minimap_path=minimap_path,
-                                                                    min_identity=min_identity,
-                                                                    verbose=verbose)
-                    
-                    # Count matches in aligned_ranges
-                    num_ranges = len([x for x in aligned_ranges.split(';') if x.strip()]) if aligned_ranges.strip() else 0
-                    
-                    # Pick best: most matches, or wider if tied
-                    if num_ranges > best_num_ranges or (num_ranges == best_num_ranges and range_width > best_range_width):
-                        best_num_ranges = num_ranges
-                        best_match = aligned_ranges
-                        best_ref_coords = (ref_chr, ref_start, ref_end)
-                        best_range_width = range_width
-                        best_keys = keys_for_this
-                        if verbose:
-                            print(f"# INFO(get_overlap_ranges_reference): intersection {intersection_idx} has {num_ranges} matched ranges (width={range_width}bp)")
-        
-        # Use the best match for output
+        for intersection_idx, feature_str in enumerate(intersections):
+            feature = feature_str.split("\t")
+            # reference coords: hapIDranges lines start with them, .h.bed lines have them in cols 7-9
+            if is_reference:
+                ref_chr, ref_start, ref_end = feature[0], int(feature[1]), int(feature[2])
+            else:
+                ref_chr, ref_start, ref_end = feature[6], int(feature[7]), int(feature[8])
+            range_width = ref_end - ref_start
+
+            # Only evaluate when: (1) add_ranges requested OR (2) multiple intersections to choose between
+            if not aligner_tool and len(intersections) == 1:
+                best_ref_coords = (ref_chr, ref_start, ref_end)
+                break
+
+            # haplotypes of this range in all genomes: the hapIDranges line itself for the reference,
+            # the hapIDranges line(s) with the checksum of the .h.bed block otherwise
+            if is_reference:
+                keys = hapID_genomes([feature_str], genomes)
+            else:
+                keys = hapID_genomes(cached_grep(grep_path, feature[4], hapIDranges), genomes)
+
+            agc_ranges = padded_agc_ranges(keys, bed_folder_path, grep_path)
+            if not agc_ranges:
+                continue
+
+            # Always use gmap for evaluation, regardless of add_ranges setting
+            aligned_ranges, ranges, range_seqs = align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
+                                                      gmap_match['sequence'], agc_ranges,
+                                                      ranked_genomes=ranked_genomes,
+                                                      aligner_tool=aligner_tool if aligner_tool else 'gmap',
+                                                      minimap_path=minimap_path,
+                                                      min_identity=min_identity,
+                                                      temp_path=temp_path,
+                                                      verbose=verbose)
+            
+            num_ranges = len([x for x in aligned_ranges.split(';') if x.strip()])
+
+            # check whether same genome is matched more than once & update mult_mappings
+            occurr = {}
+            genome_matches = re.findall(r"@([^:]+)", aligned_ranges)
+            for gname in genome_matches:
+                if gname not in occurr:
+                    occurr[gname] = 1
+                else:    
+                    occurr[gname] = occurr[gname] + 1
+                    mult_mappings = 'Yes'
+                    break
+            
+            # Pick best: most matches, or wider if tied
+            if num_ranges > best_num_ranges or (num_ranges == best_num_ranges and range_width > best_range_width):
+                best_num_ranges = num_ranges
+                best_match = aligned_ranges
+                best_ref_coords = (ref_chr, ref_start, ref_end)
+                best_range_width = range_width
+                if verbose:
+                    print(f"# INFO(get_overlap_ranges): intersection {intersection_idx} has {num_ranges} matched ranges (width={range_width}bp)")
+
         if best_ref_coords:
             ref_chr, ref_start, ref_end = best_ref_coords
+            ref_strand = strand if is_reference else '.'
             match_tsv = (
-                f'{ref_chr}\t{ref_start}\t{ref_end}\t{strand}\t'
+                f'{ref_chr}\t{ref_start}\t{ref_end}\t{ref_strand}\t'
                 f'{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t')
 
-            # Only return graph ranges if add_ranges was requested
             # Note: temp FASTA path is concatenated to ranges
-            if best_match and aligner_tool:
-                all_ranges = best_match
-                if fasta_prefix != '' and ranges and range_seqs:
-                    multifastafile = write_temp_fasta_file(ranges, range_seqs, 
-                                                           fasta_prefix, fasta_path)
-                    all_ranges = all_ranges + ";" + multifastafile
-            else:
-                all_ranges = '.'
+            if fasta_prefix != '' and ranges and range_seqs:
+                multifastafile = write_temp_fasta_file(ranges, range_seqs, 
+                                                        fasta_prefix, temp_path)
+                best_match = best_match + ";" + multifastafile
+                        
         else:
-            match_tsv = f'.\t.\t.\t.\t{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t'
-            all_ranges = ""
+            match_tsv = no_ref_tsv
 
     except subprocess.CalledProcessError as e:
-        print(f'# ERROR(get_overlap_ranges_reference): {e.cmd} failed: {e.stderr}')
+        print(f'# ERROR(get_overlap_ranges): {e.cmd} failed: {e.stderr}')
 
-    return match_tsv + all_ranges
+    # Only return graph ranges if add_ranges was requested
+    if is_reference:
+        if not best_ref_coords:
+            return match_tsv + ('' if match_tsv else '.')
+        return match_tsv + (best_match if (best_match and aligner_tool) else '.')
+    return match_tsv + (best_match if aligner_tool else '.')
 
 
 # %%
@@ -864,15 +916,15 @@ def has_graph_overlap(match, reference_name, hapIDranges, hvcf_bed,
     else:
         bed_source = f"{hvcf_bed}/{genome}.h.bed"
 
+    if not os.path.isfile(bed_source):
+        print(f"# WARN(has_graph_overlap): missing {bed_source}, matches in {genome} are out of graph")
+        return False
+
     command = f"{bedtools_path} intersect -a {bed_source} -b stdin -nonamecheck -e -F {coverage} -f {coverage} -sorted"
     try:
-        result = subprocess.run(command,
-                                shell=True, check=True, text=True,
-                                input=match_interval,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
-        return len(result.stdout.splitlines()) > 0
-    except subprocess.CalledProcessError:
+        return len(cached_bedtools_intersect(command, match_interval)) > 0
+    except subprocess.CalledProcessError as e:
+        (f"# WARN(has_graph_overlap): bedtools failed on {bed_source}: {e.stderr.strip()}")
         return False
 
 
@@ -883,13 +935,15 @@ def run_gmap_genomes(pangenome_genomes, gmap_path, gmap_db, fasta_filename,
                          genomic=False,
                          reference_name='', hapIDranges='', hvcf_bed='',
                          bedtools_path='bedtools', min_coverage_range=75.0,
-                         verbose=False):
+                         seq_orders=None, max_paths=MAX_PATHS_DEFAULT, verbose=False):
     """Iteratively gmaps input FASTA file against list of genomes.
-    Returns dictionary with GMAP matches with sequence names as 1ary keys.
-    For each input sequence the following 2ary keys are created: 
-    i) integer with number of matches (default 0),    
-    ii) string with matched genome name (default ''), 
-    iii to viii) strings with chromosome, start, end, strand, identity, cover
+    Up to max_paths alignments (gmap -n) are reported per sequence and genome.
+    By default all sequences follow the order of pangenome_genomes. With seq_orders (dictionary
+    with sequence names as keys and lists of genomes as values, from k-mer presorting) each
+    sequence follows its own order: at each step, sequences are grouped by their next genome.
+    Returns two dictionaries with sequence names as keys:
+    i) lists of GMAP matches (see valid_matches),
+    ii) lists of genomes scanned with GMAP for that sequence, in scan order.
     """
 
     # regexes to parse gmap stderr
@@ -898,307 +952,454 @@ def run_gmap_genomes(pangenome_genomes, gmap_path, gmap_db, fasta_filename,
     pattern2 = r'For big genomes of more than'
     pattern3 = r'This is a large genome of more than'
 
-    gmap_matches = {}
-
-    # parse sequences and init dictionary of matches
+    # parse sequences and init dictionaries of matches and scanned genomes
     seqnames, sequences = parse_fasta_file(fasta_filename)
-    for seqname in seqnames:
-        gmap_matches[seqname] = [] 
+    gmap_matches = {seqname: [] for seqname in seqnames}
+    searched_genomes = {seqname: [] for seqname in seqnames}
      
     pending_seqnames = set(seqnames)
+    if seq_orders is None:
+        seq_orders = {seqname: pangenome_genomes for seqname in seqnames}
 
-    # loop over genomes hierarchically
-    for genome in pangenome_genomes:
+    # loop over genomes hierarchically, step i uses the i-th genome in the order of each sequence
+    for step in range(len(pangenome_genomes)):
 
-        # only gmap sequences that still have no in-graph hit
-        g_seqnames = [seqname for seqname in seqnames if seqname in pending_seqnames]
-        g_sequences = {seqname: sequences[seqname] for seqname in g_seqnames}
+        # only gmap sequences that still have no in-graph hit, grouped by genome
+        groups = {}
+        for seqname in seqnames:
+            if seqname in pending_seqnames and step < len(seq_orders[seqname]):
+                groups.setdefault(seq_orders[seqname][step], []).append(seqname)
 
-        if len(g_seqnames) == 0:
+        if len(groups) == 0:
             if verbose == True:
                 print(f"# INFO(run_gmap_genomes): all sequences already have at least one in-graph hit\n")
             break
 
-        if verbose == True:
-            print(f"\n# INFO(run_gmap_genomes): gmap {len(g_seqnames)} sequences against {genome}")
+        for genome in sorted(groups, key=pangenome_genomes.index):
+            g_seqnames = groups[genome]
+            g_sequences = {seqname: sequences[seqname] for seqname in g_seqnames}
+            for seqname in g_seqnames:
+                searched_genomes[seqname].append(genome)
 
-        # create temp FASTA file with sequences to gmap        
-        g_prefix = uuid.uuid4().hex
-        g_fasta_filename = write_temp_fasta_file(g_seqnames, g_sequences, g_prefix, path) 
-
-        g_gff_filename = f"{path}/{genome}.{g_prefix}.gff3"
-        
-        # try default gmap 
-        gmap_command = (
-            f"{gmap_path} -D {gmap_db} -d {genome} -t {cores} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
-        if genomic == True:
-            gmap_command = (
-                f"{gmap_path} --nosplicing -D {gmap_db} -d {genome} -t {cores} {g_fasta_filename} -f gff3_gene > {g_gff_filename}") 
-        if verbose == True:
-            print(f'# {gmap_command}')
-
-        try:
-            result = subprocess.run(gmap_command, shell=True, check=True, 
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if verbose == True:
-                print(result.stdout.decode())
+                print(f"\n# INFO(run_gmap_genomes): gmap {len(g_seqnames)} sequences against {genome}")
 
-        except subprocess.CalledProcessError as e:
+            # create temp FASTA file with sequences to gmap        
+            g_prefix = uuid.uuid4().hex
+            g_fasta_filename = write_temp_fasta_file(g_seqnames, g_sequences, g_prefix, path) 
 
-            # long reads ie m84096_250523_032626_s1/247992835/ccs might fail unless splicing is disabled,
-            # sometimes this warning is never printed, only SIGSEGV occurs
-            match0 = re.search(pattern0, e.stderr.decode())
-            if match0:
-                print(f"# WARN: {match0.group(0)} ({genome}), consider using --genomic to disable splicing") 
-            elif re.search(pattern1, e.stderr.decode()):
-                print(f"# WARN: SIGSEGV detected ({genome}), consider using --genomic to disable splicing")
+            g_gff_filename = f"{path}/{genome}.{g_prefix}.gff3"
+        
+            # try default gmap 
+            gmap_command = (
+                f"{gmap_path} -D {gmap_db} -d {genome} -t {cores} -n {max_paths} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
+            if genomic == True:
+                gmap_command = (
+                    f"{gmap_path} --nosplicing -D {gmap_db} -d {genome} -t {cores} -n {max_paths} {g_fasta_filename} -f gff3_gene > {g_gff_filename}") 
+            if verbose == True:
+                print(f'# {gmap_command}')
 
-            else:
-                # regexes to decide whether gmapl is needed (genomes > 4Gbp)
-                match2 = re.search(pattern2, e.stderr.decode())
-                match3 = re.search(pattern3, e.stderr.decode())
+            try:
+                result = subprocess.run(gmap_command, shell=True, check=True, 
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if verbose == True:
+                    print(result.stdout.decode())
 
-                # try gmapl instead
-                if match2 or match3:
-                    if verbose == True:
-                        print(f"# Running gmapl for {genome}")
+            except subprocess.CalledProcessError as e:
 
-                    gmap_command = (
-                        f"{gmap_path}l -D {gmap_db} -d {genome} -t {cores} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
-                    if genomic == True:
-                        gmap_command = (
-                            f"{gmap_path}l --nosplicing -D {gmap_db} -d {genome} -t {cores} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
-                    
-                    try:
-                        result = subprocess.run(gmap_command, shell=True, check=True, 
-                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                        if verbose == True:
-                            print(result.stdout.decode())
-
-                    except subprocess.CalledProcessError as e:
-                        print(f"\nERROR(run_gmap_genomes): '{e.cmd}' (gmapl) returned non-zero exit status {e.returncode}.")
+                # long reads ie m84096_250523_032626_s1/247992835/ccs might fail unless splicing is disabled,
+                # sometimes this warning is never printed, only SIGSEGV occurs
+                match0 = re.search(pattern0, e.stderr.decode())
+                if match0:
+                    print(f"# WARN: {match0.group(0)} ({genome}), consider using --genomic to disable splicing") 
+                elif re.search(pattern1, e.stderr.decode()):
+                    print(f"# WARN: SIGSEGV detected ({genome}), consider using --genomic to disable splicing")
 
                 else:
-                    print(f"\nERROR(run_gmap_genomes): '{e.cmd}' (gmap) returned non-zero exit status {e.returncode}.")
+                    # regexes to decide whether gmapl is needed (genomes > 4Gbp)
+                    match2 = re.search(pattern2, e.stderr.decode())
+                    match3 = re.search(pattern3, e.stderr.decode())
 
-        genome_matches = valid_matches(g_gff_filename,genome,sequences,min_identity,min_coverage,verbose=verbose)
-        for seqname in genome_matches:
-            gmap_matches[seqname].extend(genome_matches[seqname])
+                    # try gmapl instead
+                    if match2 or match3:
+                        if verbose == True:
+                            print(f"# Running gmapl for {genome}")
 
-            # stop iterating this sequence only when at least one match overlaps graph ranges
-            for match in genome_matches[seqname]:
-                has_overlap = has_graph_overlap(
-                    match,
-                    reference_name,
-                    hapIDranges,
-                    hvcf_bed,
-                    bedtools_path=bedtools_path,
-                    coverage=min_coverage_range/100)
-                if has_overlap:
-                    pending_seqnames.discard(seqname)
-                    break
+                        gmap_command = (
+                            f"{gmap_path}l -D {gmap_db} -d {genome} -t {cores} -n {max_paths} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
+                        if genomic == True:
+                            gmap_command = (
+                                f"{gmap_path}l --nosplicing -D {gmap_db} -d {genome} -t {cores} -n {max_paths} {g_fasta_filename} -f gff3_gene > {g_gff_filename}")
+                    
+                        try:
+                            result = subprocess.run(gmap_command, shell=True, check=True, 
+                                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            if verbose == True:
+                                print(result.stdout.decode())
 
-        # clean up temp files
-        os.remove(g_gff_filename)
-        os.remove(g_fasta_filename)
-        
-    return gmap_matches
+                        except subprocess.CalledProcessError as e:
+                            print(f"\nERROR(run_gmap_genomes): '{e.cmd}' (gmapl) returned non-zero exit status {e.returncode}.")
+
+                    else:
+                        print(f"\nERROR(run_gmap_genomes): '{e.cmd}' (gmap) returned non-zero exit status {e.returncode}.")
+
+            genome_matches = valid_matches(g_gff_filename,genome,sequences,min_identity,min_coverage,verbose=verbose)
+            for seqname in genome_matches:
+                gmap_matches[seqname].extend(genome_matches[seqname])
+
+                # gmap -n reports at most max_paths alignments: reaching it means there may be more copies
+                if len(genome_matches[seqname]) >= max_paths:
+                    print(f"# WARN(run_gmap_genomes): {seqname} has {len(genome_matches[seqname])} matches in {genome}, "
+                          f"the --max_paths limit, more copies may exist: raise --max_paths to report them")
+
+                # stop iterating this sequence only when at least one match overlaps graph ranges
+                for match in genome_matches[seqname]:
+                    has_overlap = has_graph_overlap(
+                        match,
+                        reference_name,
+                        hapIDranges,
+                        hvcf_bed,
+                        bedtools_path=bedtools_path,
+                        coverage=min_coverage_range/100)
+                    if has_overlap:
+                        pending_seqnames.discard(seqname)
+                        break
+
+            # clean up temp files
+            os.remove(g_gff_filename)
+            os.remove(g_fasta_filename)
+
+    return gmap_matches, searched_genomes
 
 # %%
-def get_overlap_ranges_pangenome(gmap_match,hapIDranges,genomes,bedfile,bed_folder_path,
-                                coverage=0.75,mult_mappings='No',all_graph_matches=False,
-                                aligner_tool='gmap',
-                                bedtools_path='bedtools',grep_path='grep',
-                                agc_path='agc', agc_db_path='', 
-                                gmap_path='gmap', minimap_path='minimap',
-                                fasta_prefix='', fasta_path='/tmp/',
-                                ranked_genomes=None,
-                                min_identity=0.0,
-                                verbose=False):
-    """Retrieves PHG keys for ranges overlapping gmap match in 1st matched pangenome assembly.
-    BED file is usually a .h.bed file with sorted ranges extracted from PHG .h.vcf.gz files.
-    Passed coverage is used to intersect ranges and match. Overlap does not consider strandness.
-    Note: If a sequence is more than once mapped in a genome, only the 1st match is used.
-    Note: agc & gmap only used when all_graph_matches=True to confirm range matches. # Now this should not be true
-    Returns: string with matched coords in TSV format.
-    Column order in TSV: ref_chr, ref_start, ref_end, ref_strand (. if absent in ref), 
-    match_genome, match_chr, match_start, match_end, match_strand, 
-    match_identity,match_coverage,other_matches (Yes/No),graph_ranges.
-    Note: when fasta_prefix is not empty the last item in graph_ranges is a temporary FASTA path with range sequences"""
+# K-MER PRESORTING
+def run_ropebwt3(ropebwt3_path, fmd_file, seqnames, sequences, fasta_filename,
+                 mode=KMER_MODE_DEFAULT, kmer_size=KMER_SIZE_DEFAULT, kmer_step=KMER_STEP_DEFAULT,
+                 max_hits=KMER_MAX_HITS_DEFAULT, cores=4, verbose=False):
+    """Looks up queries as exact matches (at least kmer_size bp) in the FMD with ropebwt3 mem,
+    memory-mapped (-M), reporting up to max_hits positions per hit. Two possible modes:
+    mode kmer) each query is split in overlapping k-mers (size kmer_size, every kmer_step bases)
+    by ropebwt3 fa2kmer, piped into mem. Every k-mer is looked up independently, so a genome
+    with a few SNPs still shares most k-mers and gets a graded score.
+    mode mem) whole queries, only maximal exact matches (MEMs) are reported, so a genome whose
+    match is contained in a longer match of another genome gets no hit there. Faster, but
+    scores of genomes other than the best ones are less informative.
+    Hits with more than max_hits positions are skipped as repetitive.
+    Returns two dictionaries with query names as keys:
+    i) lists of hits (qstart, qend, [hapIDs]),
+    ii) counts: total (k-mers of the query, or MEMs found), no_hit (k-mers without hits,
+    including those with N; kmer mode only), repetitive, informative."""
 
-    keys = {}
-    match_tsv = ''
-    graph_keys = []
-    aligned_ranges = '.'
-    best_match = ""
-    best_num_ranges = 0
-    best_ref_coords = None
-    best_range_width = 0
-    
-    # Clean up path to avoid double slashes
-    # Alredy happened to me in the past :')
-    bed_folder_path = bed_folder_path.rstrip('/')
-    
-    chrom = gmap_match['chrom']
-    genome = gmap_match['genome']
-    start = gmap_match['start']
-    end = gmap_match['end']
-    strand = gmap_match['strand']
-    ident = gmap_match['ident']
-    cover = gmap_match['cover']
+    hits = {seqname: [] for seqname in seqnames}
+    stats = {seqname: dict(total=0, no_hit=0, repetitive=0, informative=0) for seqname in seqnames}
+    if mode == 'kmer':
+        for seqname in seqnames:
+            seq_len = len(sequences[seqname])
+            n_kmers = max(0, (seq_len - kmer_size) // kmer_step + 1)
+            stats[seqname].update(total=n_kmers, no_hit=n_kmers)
 
-    if verbose == True:
-        print(f"# Checking match for {chrom}:{start}-{end} at {bedfile}")
+    kmer_command = [ropebwt3_path, 'fa2kmer', '-k', str(kmer_size), '-w', str(kmer_step), fasta_filename]
+    mem_command = [ropebwt3_path, 'mem', '-M', '-t', str(cores), '-l', str(kmer_size),
+                   '-p', str(max_hits), fmd_file, '-' if mode == 'kmer' else fasta_filename]
+    if verbose:
+        pipe = f"{' '.join(kmer_command)} | " if mode == 'kmer' else ''
+        print(f"# INFO(run_ropebwt3): {pipe}{' '.join(mem_command)}")
 
-    # prepare bedtools intersect command to find overlapping range, no strand check,
-    # see also https://github.com/arq5x/bedtools2/issues/679,
-    # bedfile should contain lines like this:
-    # chr1H	975076	975705	+	3e9613a955ec342330fd2138f652fddc	HOR_13942	chr1H	76744	77373	35451ad1b65dd5ff4d940f914c21dbe1
-    command = f"{bedtools_path} intersect -a {bedfile} -b stdin -nonamecheck -e -F {coverage} -f {coverage} -sorted "
+    t0 = time.time()
+    kmer_proc = None
+    if mode == 'kmer':
+        kmer_proc = subprocess.Popen(kmer_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    result = subprocess.run(mem_command, stdin=kmer_proc.stdout if kmer_proc else None,
+                            check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if kmer_proc:
+        kmer_proc.stdout.close()
+        if kmer_proc.wait() != 0:
+            raise subprocess.CalledProcessError(kmer_proc.returncode, kmer_command)
+    if verbose:
+        print(f"# INFO(run_ropebwt3): ropebwt3 finished in {time.time() - t0:.1f}s, "
+              f"{len(result.stdout.splitlines())} hits")
 
-    # BED-format interval of gmap match
-    match_interval = f'{chrom}\t{start}\t{end}'
-
-    # actually call bedtools
-    try:
-        result = subprocess.run(command,
-                                shell=True,check=True,text=True,input=match_interval,
-                                stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                        
-        intersections = result.stdout.splitlines()
-        if verbose == True:
-            print(f"# INFO(get_overlap_ranges_pangenome):\n# chrom\tstart\tend\tstrand\tchecksum\tgenome\tref_chr\tref_start\tref_end\tref_checksum\n{result.stdout}")
-
-
-        if(len(intersections) == 0):
-            match_tsv = f'.\t.\t.\t.\t{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t'
-            return match_tsv + aligned_ranges
-
-        elif len(intersections) > 1:
-            print(f"# WARN(get_overlap_ranges_pangenome): > several overlaps.  Checking ranges (even if you didn't ask for) to pick most accurate reference coords.")
-
-        # Only evaluate when: (1) add_ranges requested OR (2) multiple intersections to choose between
-        should_evaluate = aligner_tool or len(intersections) > 1
-        
-        # If only 1 intersection and no add_ranges, just use it without evaluation
-        if not should_evaluate and len(intersections) == 1:
-            feature = str(intersections[0]).split("\t")
-            feature[-1] = feature[-1].replace("\n", "")
-            ref_chr = feature[6]
-            ref_start = int(feature[7])
-            ref_end = int(feature[8])
-            best_ref_coords = (ref_chr, ref_start, ref_end)
-            best_match = ""
+    # line format: qname qstart qend interval_size n_reported hapID:strand:pos ...
+    # in kmer mode qname is seqname:start-end, with the 1-based position of the k-mer in the query
+    for line in result.stdout.splitlines():
+        cols = line.split('\t')
+        if len(cols) < 5:
+            continue
+        seqname, qstart, qend = cols[0], int(cols[1]), int(cols[2])
+        if mode == 'kmer':
+            seqname, kmer_range = seqname.rsplit(':', 1)
+            qstart = int(kmer_range.split('-')[0]) - 1
+            qend = qstart + kmer_size
+        if seqname not in stats:
+            continue
+        if mode == 'kmer':
+            stats[seqname]['no_hit'] -= 1
         else:
-            # Evaluate each bedtools result to pick the best one
-            for intersection_idx, feature_str in enumerate(intersections):
-                feature = str(feature_str).split("\t")
-                feature[-1] = feature[-1].replace("\n", "")
-                ref_chr = feature[6]
-                ref_start = int(feature[7])
-                ref_end = int(feature[8])
-                range_width = ref_end - ref_start
-                
-                # Collect keys from this intersection
-                graph_keys_for_this = [feature[4]]
-                
-                # Look up graph ranges from hapIDranges
-                keys_for_ranges = {}
-                for graph_key in graph_keys_for_this:
-                    command = f"{grep_path} {graph_key} {hapIDranges}"
-                    try:
-                        result = subprocess.run(command,
-                                        shell=True, check=True, text=True, input=match_interval,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                        graph_data = result.stdout.splitlines()
-                        
-                        if len(graph_data) > 0:
-                            for graph_line in graph_data:
-                                gfeature = graph_line.split("\t")
-                                gfeature[-1] = gfeature[-1].strip()
-                                for c in range(0, len(genomes)):
-                                    k = gfeature[c+3]
-                                    if k != ".":
-                                        clean_k = k[1:-1]
-                                        if clean_k not in keys_for_ranges:
-                                            keys_for_ranges[clean_k] = set()
-                                        keys_for_ranges[clean_k].add(genomes[c])
-                    except subprocess.CalledProcessError:
-                        pass
-                
-                # Retrieve AGC ranges for this intersection
-                agc_ranges = []
-                for k in keys_for_ranges:
-                    for key_genome in keys_for_ranges[k]:
-                        range_bedfile = f"{bed_folder_path}/{key_genome}.h.bed"
-                        command = f"{grep_path} {k} {range_bedfile}"
-                        try:
-                            result = subprocess.run(command,
-                                            shell=True, check=True, text=True, input=match_interval,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                            for b in result.stdout.splitlines():
-                                bed_data = b.split("\t")
-                                if len(bed_data) > 4:
-                                    bstart = int(bed_data[1])
-                                    bend = int(bed_data[2])
-                                    block_length = bend - bstart
-                                    padding = int(block_length * PADDING_PERCENT_DEFAULT)
-                                    padded_start = max(0, bstart - padding)
-                                    padded_end = bend + padding
-                                    padded_range = f'{bed_data[0]}@{key_genome}:{padded_start}-{padded_end}'
-                                    agc_ranges.append(padded_range)
-                        except subprocess.CalledProcessError:
-                            pass
-                
-                # Evaluate this intersection
-                if agc_ranges:
-                    agc_ranges = sorted(set(agc_ranges))
-                    agc_ranges = filter_nested_agc_ranges(agc_ranges)
-                    # Always use gmap for evaluation, regardless of add_ranges setting
-                    eval_aligner_tool = aligner_tool if aligner_tool else 'gmap'
-                    aligned_ranges_result, ranges, range_seqs = align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
-                                                                gmap_match['sequence'], agc_ranges,
-                                                                ranked_genomes=ranked_genomes,
-                                                                aligner_tool=eval_aligner_tool,
-                                                                minimap_path=minimap_path,
-                                                                min_identity=min_identity,
-                                                                verbose=verbose)
-                    
-                    # Count matches 
-                    num_ranges = len([x for x in aligned_ranges_result.split(';') if x.strip()]) if aligned_ranges_result.strip() else 0
-                    
-                    # Pick best: most matches, or wider if tied
-                    if num_ranges > best_num_ranges or (num_ranges == best_num_ranges and range_width > best_range_width):
-                        best_num_ranges = num_ranges
-                        best_match = aligned_ranges_result
-                        best_ref_coords = (ref_chr, ref_start, ref_end)
-                        best_range_width = range_width
-                        if verbose:
-                            print(f"# INFO(get_overlap_ranges_pangenome): intersection {intersection_idx} has {num_ranges} matched ranges (width={range_width}bp)")
-        
-        # Use best match for output
-        if best_ref_coords:
-            ref_chr, ref_start, ref_end = best_ref_coords
-            match_tsv = (
-                f'{ref_chr}\t{ref_start}\t{ref_end}\t.\t'
-                f'{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t')
-        else:
-            match_tsv = f'.\t.\t.\t.\t{genome}\t{chrom}\t{start}\t{end}\t{strand}\t{ident}\t{cover}\t{mult_mappings}\t'
+            stats[seqname]['total'] += 1
+        if int(cols[3]) > int(cols[4]) or len(cols) < 6:
+            stats[seqname]['repetitive'] += 1
+            continue
+        hits[seqname].append((qstart, qend, [hit.split(':')[0] for hit in cols[5:]]))
+        stats[seqname]['informative'] += 1
 
-    except subprocess.CalledProcessError as e:
-        print(f'ERROR(get_overlap_ranges_pangenome): {e.cmd} failed: {e.stderr}')
-    
-    # Only return graph ranges if add_ranges was requested, otherwise return empty
-    # Note: temp FASTA path is concatenated to ranges
-    if aligner_tool:
-        final_ranges = best_match
-        if fasta_prefix != '' and ranges and range_seqs:
-            multifastafile = write_temp_fasta_file(ranges, range_seqs, fasta_prefix, fasta_path)
-            final_ranges = final_ranges + ";" + multifastafile
+    if verbose:
+        for seqname in seqnames:
+            st = stats[seqname]
+            no_hit = f"{st['no_hit']} without hits, " if mode == 'kmer' else ''
+            print(f"# INFO(run_ropebwt3): {seqname} {st['total']} {'k-mers' if mode == 'kmer' else 'MEMs'}: "
+                  f"{st['informative']} informative, {no_hit}{st['repetitive']} repetitive (>{max_hits} hits)")
+
+    return hits, stats
+
+
+def hap_ids_to_genomes(hap_table_file, hap_ids, verbose=False):
+    """Streams hapIDtable (hapID<TAB>genome1,genome2,...) and returns dictionary
+    with the genomes of each passed hapID. Only requested hapIDs are kept in memory."""
+
+    hap2genomes = {}
+    with open(hap_table_file) as hap:
+        for line in hap:
+            cols = line.rstrip('\n').split('\t')
+            if len(cols) > 1 and cols[0] in hap_ids:
+                hap2genomes[cols[0]] = cols[1].split(',')
+
+    if verbose:
+        missing = sorted(set(hap_ids) - set(hap2genomes))
+        print(f"# INFO(hap_ids_to_genomes): {len(hap_ids)} hapIDs in k-mer hits, "
+              f"{len(hap2genomes)} found in {hap_table_file}, {len(missing)} missing")
+        if missing:
+            print(f"# INFO(hap_ids_to_genomes): missing hapIDs: {','.join(missing)}")
+    return hap2genomes
+
+
+def covered_bases(intervals):
+    """Returns number of bases in the union of half-open intervals [start,end)."""
+    total = 0
+    cur_start, cur_end = None, None
+    for start, end in sorted(intervals):
+        if cur_end is None or start > cur_end:
+            if cur_end is not None:
+                total += cur_end - cur_start
+            cur_start, cur_end = start, end
+        else:
+            cur_end = max(cur_end, end)
+    if cur_end is not None:
+        total += cur_end - cur_start
+    return total
+
+
+def kmer_profile_genomes(hits, hap2genomes, genomes, mode=KMER_MODE_DEFAULT):
+    """Takes list of hits (qstart, qend, [hapIDs]) of a query, k-mers or MEMs.
+    Returns dictionary with genome names as keys and scores as values:
+    mode kmer: number of query k-mers found in haplotypes of that genome (each k-mer
+    counted once per genome, even if it hits several haplotypes or copies);
+    mode mem: number of query bases covered by MEMs to haplotypes of that genome.
+    Restricted to passed genomes."""
+
+    allowed = set(genomes)
+    intervals = {}
+    for qstart, qend, hap_ids in hits:
+        hit_genomes = set()
+        for hap_id in hap_ids:
+            for g in hap2genomes.get(hap_id, []):
+                if g in allowed:
+                    hit_genomes.add(g)
+        for g in hit_genomes:
+            intervals.setdefault(g, []).append((qstart, qend))
+
+    if mode == 'mem':
+        return {g: covered_bases(iv) for g, iv in intervals.items()}
+    return {g: len(iv) for g, iv in intervals.items()}
+
+
+def sort_genomes_by_kmer_profile(profile, base_order, reference_name=''):
+    """Sorts genomes by k-mer support (max to min). Ties are broken by base_order
+    (genomes sorted by number of ranges), with the reference always first in a tie."""
+    rank = {g: i for i, g in enumerate(base_order)}
+    return sorted(base_order,
+                  key=lambda g: (-profile.get(g, 0), g != reference_name, rank[g]))
+
+
+def print_kmer_profile(seqname, query_len, hits, stats, hap2genomes, profile, order, base_order,
+                       reference_name='', mode=KMER_MODE_DEFAULT):
+    """Prints, for verbose output, the k-mer/MEM hits of a query with their haplotypes and genomes,
+    and the complete order of genomes with scores (shared k-mers or bp covered by MEMs),
+    % of query, base rank and ties."""
+
+    if mode == 'mem':
+        denom = query_len
+        print(f"\n# INFO(kmer_profile): {seqname} length={query_len} MEMs={stats['total']} "
+              f"kept={stats['informative']} repetitive={stats['repetitive']}")
+        for qstart, qend, hap_ids in sorted(hits):
+            genomes = sorted({g for h in hap_ids for g in hap2genomes.get(h, ['?'])})
+            print(f"# INFO(kmer_profile):   MEM [{qstart},{qend}) len={qend - qstart} "
+                  f"hits={len(hap_ids)} hapIDs={len(set(hap_ids))} genomes={','.join(genomes)}")
+        score_label = 'bp covered by MEMs, % query'
     else:
-        final_ranges = '.'
+        denom = stats['total']
+        print(f"\n# INFO(kmer_profile): {seqname} length={query_len} k-mers={stats['total']} "
+              f"informative={stats['informative']} no_hit={stats['no_hit']} "
+              f"repetitive={stats['repetitive']}")
+        score_label = 'shared k-mers, % query k-mers'
 
-    return match_tsv + final_ranges
+    hap_scores = {}
+    for qstart, qend, hap_ids in hits:
+        for h in set(hap_ids):
+            hap_scores.setdefault(h, []).append((qstart, qend))
+    hap_scores = {h: covered_bases(iv) if mode == 'mem' else len(iv) for h, iv in hap_scores.items()}
+    print(f"# INFO(kmer_profile): {seqname} {len(hap_scores)} hapIDs hit "
+          f"(hapID, {score_label}, genomes):")
+    for h, n in sorted(hap_scores.items(), key=lambda x: (-x[1], x[0])):
+        pct = 100.0 * n / denom if denom else 0.0
+        print(f"# INFO(kmer_profile):   {h}\t{n}\t{pct:.1f}%\t"
+              f"{','.join(sorted(hap2genomes.get(h, ['?'])))}")
+
+    base_rank = {g: i + 1 for i, g in enumerate(base_order)}
+
+    print(f"# INFO(kmer_profile): {seqname} genome order "
+          f"(rank, genome, {score_label}, rank by ranges):")
+    for i, g in enumerate(order, 1):
+        n = profile.get(g, 0)
+        pct = 100.0 * n / denom if denom else 0.0
+        ref = ' (reference)' if g == reference_name else ''
+        print(f"# INFO(kmer_profile):   {i:3d} {g}{ref}\t{n}\t{pct:.1f}%\t"
+              f"{base_rank[g]}")
+
+
+def kmer_presort_genomes(pangenome_genomes, kmer_settings, fasta_filename,
+                         cores=4, reference_name='', verbose=False):
+    """Sorts genomes for each query by k-mer similarity to graph haplotypes (k-mer pre-sorting),
+    to be passed to run_gmap_genomes as seq_orders.
+    Returns dictionary with sequence names as keys and lists of genomes as values,
+    or None if ropebwt3 fails, so that the default genome order is used."""
+
+    seqnames, sequences = parse_fasta_file(fasta_filename)
+
+    # k-mer profile of each query against graph haplotypes
+    mode = kmer_settings.get('mode', KMER_MODE_DEFAULT)
+    t0 = time.time()
+    try:
+        kmers, kstats = run_ropebwt3(kmer_settings['ropebwt3'], kmer_settings['fmd'],
+                                     seqnames, sequences, fasta_filename, mode=mode,
+                                     kmer_size=kmer_settings['kmer_size'],
+                                     kmer_step=kmer_settings['kmer_step'],
+                                     max_hits=kmer_settings['max_hits'],
+                                     cores=cores, verbose=verbose)
+    except (subprocess.CalledProcessError, OSError) as e:
+        stderr = getattr(e, 'stderr', '') or str(e)
+        print(f"# WARN(kmer_presorting): ropebwt3 failed, using default genome order: {stderr.strip()}")
+        return None
+
+    hap_ids = {h for qkmers in kmers.values() for _, _, hs in qkmers for h in hs}
+    hap2genomes = hap_ids_to_genomes(kmer_settings['hapIDtable'], hap_ids, verbose=verbose)
+    missing = len(hap_ids) - len(hap2genomes)
+    if hap_ids and missing > 0.05 * len(hap_ids):
+        print(f"# WARN(kmer_presorting): {missing}/{len(hap_ids)} hapIDs in k-mer hits are not "
+              f"in hapIDtable, is the index built from this graph?")
+
+    seq_orders = {}
+    for seqname in seqnames:
+        seq_kmers = kmers.get(seqname, [])
+        profile = kmer_profile_genomes(seq_kmers, hap2genomes, pangenome_genomes, mode=mode)
+        order = sort_genomes_by_kmer_profile(profile, pangenome_genomes, reference_name)
+        seq_orders[seqname] = order
+
+        if verbose:
+            # all genomes, with details
+            print_kmer_profile(seqname, len(sequences[seqname]), seq_kmers, kstats[seqname], hap2genomes,
+                               profile, order,
+                               pangenome_genomes, reference_name, mode=mode)
+
+        if not seq_kmers:
+            print(f"# WARN(kmer_presorting): {seqname} has no informative {'MEMs' if mode == 'mem' else 'k-mers'}, "
+                  "default genome order is used")
+
+    if verbose:
+        print(f"\n# kmer_presorting time: {time.time() - t0:.1f}s for {len(seqnames)} sequences\n")
+    return seq_orders
+
+
+# %%
+# REFERENCE REFINEMENT
+def reference_hit_from_ranges(graph_ranges, ref_chr, ref_start, ref_end, reference_name):
+    """Reuses the alignment already done by --add_ranges to the reference haplotype.
+    graph_ranges is the ';'-separated list of chr@genome:start-end(strand) hits.
+    Returns (start, end, strand) of the reference hit on ref_chr that overlaps most with
+    the reference range ref_start-ref_end, or None if there is none."""
+
+    best = None
+    best_overlap = 0
+    for range_str in graph_ranges.split(';'):
+        parsed = parse_graph_range_string(range_str.strip())
+        if not parsed or parsed['genome'] != reference_name or parsed['chrom'] != ref_chr:
+            continue
+        overlap = min(parsed['end'], ref_end) - max(parsed['start'], ref_start)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best = (parsed['start'], parsed['end'], parsed['strand'])
+    return best
+
+
+def refine_reference_coords(sequence, ref_chr, ref_start, ref_end, reference_name,
+                            agc_path, agc_db_path, minimap_path,
+                            min_identity, min_coverage,
+                            genomic=False, temp_path='/tmp/', verbose=False):
+    """Aligns query to the reference haplotype of a graph range to get exact coordinates.
+    The range (BED, 0-based start) is padded, cut from AGC and aligned with minimap2
+    (-x splice, or -x asm20 for genomic queries). The best alignment must reach
+    min identity and coverage (%), as GMAP matches do.
+    Returns tuple (start, end, strand) with 1-based reference coordinates, or None."""
+
+    padding = max(int((ref_end - ref_start) * PADDING_PERCENT_DEFAULT), MIN_PADDING_DEFAULT)
+    agc_start = max(0, ref_start - padding)
+    agc_end = ref_end + padding
+    agc_range = f"{ref_chr}@{reference_name}:{agc_start}-{agc_end}"
+
+    result = subprocess.run([agc_path, 'getctg', '-p', agc_db_path, agc_range],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if result.returncode != 0 or not result.stdout.startswith('>'):
+        if verbose:
+            print(f"# WARN(refine_reference_coords): agc failed for {agc_range}")
+        return None
+    range_seq = ''.join(result.stdout.splitlines()[1:])
+
+    ref_fa = write_temp_fasta_file(['range'], {'range': range_seq},
+                                   prefix_string='refine.ref.', temp_path=temp_path)
+    qry_fa = write_temp_fasta_file(['query'], {'query': sequence},
+                                   prefix_string='refine.qry.', temp_path=temp_path)
+    preset = 'asm20' if genomic else 'splice'
+    try:
+        result = subprocess.run([minimap_path, '-c', '-x', preset, ref_fa, qry_fa],
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    finally:
+        os.remove(ref_fa)
+        os.remove(qry_fa)
+
+    # PAF: qname qlen qstart qend strand tname tlen tstart tend matches block_len mapq
+    best = None
+    for line in result.stdout.splitlines():
+        cols = line.split('\t')
+        if len(cols) < 12:
+            continue
+        qlen, qstart, qend = int(cols[1]), int(cols[2]), int(cols[3])
+        tstart, tend = int(cols[7]), int(cols[8])
+        matches, block_len = int(cols[9]), int(cols[10])
+        cover = 100.0 * (qend - qstart) / qlen
+        ident = 100.0 * matches / block_len if block_len else 0.0
+        if cover < min_coverage or ident < min_identity:
+            continue
+        if best is None or matches > best[0]:
+            # agc range start is 0-based, PAF target coords are 0-based half-open
+            best = (matches, agc_start + tstart + 1, agc_start + tend, cols[4], ident, cover)
+
+    if best is None:
+        if verbose:
+            print(f"# INFO(refine_reference_coords): no alignment passing filters in {agc_range}, keep range bounds")
+        return None
+    if verbose:
+        print(f"# INFO(refine_reference_coords): {agc_range} -> {ref_chr}:{best[1]}-{best[2]}"
+              f"({best[3]}) ident={best[4]:.1f} cover={best[5]:.1f}")
+    return best[1], best[2], best[3]
 
 
 # %%
@@ -1213,7 +1414,7 @@ def main():
 
     parser.add_argument(
         "fasta_file",
-        help="path to FASTA file with sequences to map (required)"
+        help="path to FASTA file with sequences to map (required)."
     )
 
     parser.add_argument(
@@ -1246,6 +1447,11 @@ def main():
         help=f"path to minimap executable, default: minimap2"
     )
 
+    parser.add_argument('--ropebwt3_exe',
+            default='ropebwt3',
+            help='path to ropebwt3 executable, default: ropebwt3'
+    )
+
     parser.add_argument(
         "--cor", 
         default=4, 
@@ -1273,38 +1479,81 @@ def main():
     parser.add_argument(
         "--single_genome",
         default='',
-        help="selected genome to be scanned with GMAP, must be part of graph, default: all genomes. Note that --add_ranges may not work properly with this option.",
-    )   # If used together with add_ranges a warning is printed
+        help="selected genome to be scanned with GMAP, must be part of graph, default: all genomes. Note that --add_ranges may not work properly with this option."
+    )
 
     parser.add_argument(
         "--save_fasta",
         action='store_true',
-        help="save sequences of aligned graph matches to FASTA file, requires --add_ranges",
-        )
+        help="save sequences of aligned graph matches to FASTA file; filename is last element in ranges CSV, requires --add_ranges",
+    )
 
     parser.add_argument(
         '--verb', 
         action='store_true', 
-        help='Increase verbosity in output'
+        help='Increase verbosity in output.'
     )
     
     parser.add_argument(
         '--genomic', 
         action='store_true', 
-        help='Input sequences are genomic, turn off splicing'
+        help='Input sequences are genomic, turn off splicing.'
     )
     
     parser.add_argument('--add_ranges', 
         type=str,
         choices=['gmap', 'minimap', 'both'],
-        help='Add all pangenome ranges matching input sequences using specified tool (gmap, minimap, or both)'
+        help='Add all pangenome ranges matching input sequences using specified tool (gmap, minimap, or both), ' \
+             'sometimes finding additional multiple mappings in case of tandem copies.'
     )
     
     parser.add_argument('--force_ranges',
         action='store_true',
-        help='When no graph overlap is found, search across all genomes using gmap to find ranges'
+        help='When no graph overlap is found, search across all genomes using gmap to find ranges.'
     )
-  
+
+    parser.add_argument('--kmer_presorting', '--kmer-presorting',
+        dest='kmer_presorting', action='store_true',
+        help='before GMAP, sort genomes for each query by k-mer similarity, using the ropebwt3 index '
+             'of graph haplotypes (`phg rope-bwt-index`) given in the graph YAML with key '
+             'ropebwt_fmd (prefix.fmd), default: off'
+    )
+
+    parser.add_argument('--kmer_mode',
+        choices=['kmer', 'mem'], default=KMER_MODE_DEFAULT,
+        help='only with --kmer-presorting: kmer scores genomes by shared sliding k-mers of the query '
+             '(graded scores, slower); mem does it by maximal exact matches cover of the query '
+             '(faster; only the genomes with the best, longest exact matches are scored, all other '
+             f'genomes keep the default order), default: {KMER_MODE_DEFAULT}'
+    )
+
+    parser.add_argument('--kmer_step',
+        type=int, default=KMER_STEP_DEFAULT,
+        help=f'kmer mode only: the query is cut into {KMER_SIZE_DEFAULT}-mers starting every STEP bp '
+             f'(1 = every position), so a query of length L gives ~L/STEP k-mers, each one index lookup. '
+             f'Keep 1 for genes/cDNAs; use 5-20 for long genomic queries (tens-hundreds of kb) '
+             f'to run faster with a sampled score, default: {KMER_STEP_DEFAULT}'
+    )
+
+    parser.add_argument('--kmer_max_hits',
+        type=int, default=KMER_MAX_HITS_DEFAULT,
+        help=f'k-mers with more hits are ignored as repetitive (ropebwt3 mem -p), default: {KMER_MAX_HITS_DEFAULT}'
+    )
+
+    parser.add_argument('--max_paths',
+        type=int, default=MAX_PATHS_DEFAULT,
+        help='max number of GMAP alignments (copies) reported per query in each genome (gmap -n); '
+             'each one is reported in its own row. Raise it for gene families with more copies, '
+             f'it is slower with --add_ranges, default: {MAX_PATHS_DEFAULT}'
+    )
+
+    parser.add_argument('--no_ref_refine',
+        action='store_true',
+        help='only with --kmer-presorting or --single_genome: for matches in non-reference genomes report bounds of the '
+             'reference range, instead of exact coordinates from aligning the query to the reference '
+             'haplotype of that range (minimap2)'
+    )
+
     args = parser.parse_args()
 
     # Sequential execution for now, parallelization could be implemented later if needed
@@ -1337,6 +1586,16 @@ def process_sequences_serial(args):
             hapIDtable  = config['hapIDtable']
             hapIDranges = config['hapIDranges']
             gmap_exe = config['gmap_exe']
+            ropebwt_fmd = config['ropebwt_fmd']
+
+            try:
+                ropebwt_len = config['ropebwt_len']
+            except KeyError:
+                ropebwt_len = ropebwt_fmd + '.len.gz' 
+            try:
+                ropebwt_ssa = config['ropebwt_ssa']
+            except KeyError:
+                ropebwt_ssa = ropebwt_fmd + '.ssa'
 
             if 'chr_syns' in config:
                 # if chr_syns is present, it is a dictionary with chromosome synonyms
@@ -1347,6 +1606,7 @@ def process_sequences_serial(args):
     bedtools_exe  = args.bedtools_exe
     agc_exe       = args.agc_exe
     minimap_exe   = args.minimap_exe
+    ropebwt3_exe  = args.ropebwt3_exe
     ncores        = int(args.cor)
     min_identity  = float(args.minident)
     min_coverage  = float(args.mincover)
@@ -1354,15 +1614,53 @@ def process_sequences_serial(args):
     temp_path     = args.tmp_path
     verbose_out   = args.verb
     genomic       = args.genomic
+    kmer_mode     = args.kmer_mode
+    max_paths     = args.max_paths
+    if max_paths < 1:
+        print("# ERROR: --max_paths must be >= 1")
+        sys.exit(-2)
 
     # Logic for add_ranges
     aligner_tool  = args.add_ranges
     do_add_ranges = (aligner_tool is not None)
     force_ranges  = args.force_ranges
     if do_add_ranges:  
-        save_fasta = args.save_fasta 
-    
+        save_fasta = args.save_fasta
+    else:
+        save_fasta = False
+
     single_genome = args.single_genome
+
+    # reference refinement only makes sense with k-mer presorting or --single_genome: otherwise
+    # the reference is the first genome scanned by GMAP and its matches already have exact coordinates
+    refine_applies = bool(args.kmer_presorting) or single_genome != ''
+    ref_refine = refine_applies and not args.no_ref_refine
+    if args.no_ref_refine and not refine_applies:
+        print("# WARNING: --no_ref_refine has no effect without --kmer-presorting or --single_genome")
+
+    kmer_settings = None
+    if args.kmer_presorting:
+        if not (os.path.isfile(ropebwt_fmd) or os.path.isfile(ropebwt_len) or os.path.isfile(ropebwt_ssa)):
+            print(f"# ERROR: --kmer-presorting needs the ropebwt3 index of the graph in {args.graph_yaml}: "
+                  f"please add ropebwt_fmd (prefix.fmd); ropebwt_len (prefix.fmd.len.gz) and "
+                  f"ropebwt_ssa (prefix.fmd.ssa) can also be indicated, else they are inferred from the fmd prefix")
+            sys.exit(-3)
+
+        if args.kmer_step < 1:
+            print(f"# ERROR: --kmer_step must be >= 1")
+            sys.exit(-4)
+
+        kmer_settings = {
+            'fmd': ropebwt_fmd,
+            'len': ropebwt_len,
+            'ssa': ropebwt_ssa,   
+            'ropebwt3': ropebwt3_exe,
+            'hapIDtable': hapIDtable,
+            'mode': kmer_mode,
+            'kmer_size': KMER_SIZE_DEFAULT,
+            'kmer_step': args.kmer_step,
+            'max_hits': args.kmer_max_hits,
+        }
 
     ######################################################
 
@@ -1375,10 +1673,21 @@ def process_sequences_serial(args):
     print(f"# minimum identity %: {min_identity}")
     print(f"# minimum coverage %: {min_coverage}")
     print(f"# minimum coverage range %: {min_coverage_range}")
-    print(f"# add_ranges: {do_add_ranges} (Tool: {aligner_tool if do_add_ranges else 'None'}, save_fasta: {save_fasta if do_add_ranges else 'None'})")
+    print(f"# add_ranges: {do_add_ranges} (Tool: {aligner_tool if do_add_ranges else 'None'}, save_fasta: {save_fasta if do_add_ranges else 'False'})")
     print(f"# force_ranges: {force_ranges}")
     print(f"# genomic: {genomic}")
-    print("# citation: Sarria J et al (2026) bioRxiv 2026.08.06.741139; doi: https://doi.org/10.64898/2026.08.06.741139\n");
+    print(f"# max_paths: {max_paths}")
+    if kmer_settings:
+        mode_desc = (f"mode mem, min MEM {KMER_SIZE_DEFAULT}" if kmer_mode == 'mem'
+                     else f"mode kmer, k={KMER_SIZE_DEFAULT}, step {args.kmer_step}")
+        print(f"# kmer_presorting: {kmer_settings['fmd']} ({mode_desc}, "
+              f"max hits {args.kmer_max_hits})")
+        print(f"# ropebwt3: {kmer_settings['ropebwt3']}")
+    else:
+        print(f"# kmer_presorting: False")
+    if refine_applies:
+        print(f"# ref_refine: {ref_refine}")
+    print("# citation: Sarria J et al (2026) bioRxiv 2026.08.06.741139; doi: https://doi.org/10.64898/2026.08.06.741139");
 
     if single_genome != '' and do_add_ranges:
         print(f"# WARNING: --add_ranges may not work properly when --single_genome is used")
@@ -1390,7 +1699,8 @@ def process_sequences_serial(args):
         verbose=verbose_out) 
 
     if single_genome == '':
-        print(f"# ranked pangenome genomes: {', '.join(ranked_pangenome_genomes)}\n")    
+        unsorted = ' (unsorted for k-mer presorting, each query has its own order)' if kmer_settings else ''
+        print(f"# genomes ranked by ranges{unsorted}: {', '.join(ranked_pangenome_genomes)}\n")    
     elif single_genome in ranked_pangenome_genomes: 
         ranked_pangenome_genomes = [ single_genome ]
         print(f"# single genome to be scanned with GMAP: {single_genome}\n") 
@@ -1400,42 +1710,43 @@ def process_sequences_serial(args):
         gmap_index_file = f"{gmap_db}/{genome}/{genome}.ref153positions"        
         if not os.path.isfile(gmap_index_file):
             print(f"# ERROR: missing GMAP index for {genome}, please index")
-            sys.exit(-2)
+            sys.exit(-5)
 
     graph_pangenome_genomes = genomes_from_graph(hapIDranges)   
     
     # define prefix for temp & output files
     temp_prefix = uuid.uuid4().hex
         
-    # match all sequences in one batch    
-    gmap_matches = run_gmap_genomes(
-        ranked_pangenome_genomes, 
-        gmap_exe, gmap_db, 
-        fasta_file, 
-        min_identity, min_coverage,
-        ncores, 
-        temp_prefix, temp_path,
-        genomic,
-        reference_name,
-        hapIDranges,
-        hvcf_bed,
-        bedtools_exe,
-        min_coverage_range,
-        verbose=verbose_out)
-    
-    # Track which genomes were actually gmapped (have results in gmap_matches)
-    # These should NOT be re-searched by force_ranges
-    genomes_already_gmapped = set()
-    for seqname in gmap_matches:
-        for match in gmap_matches[seqname]:
-            genomes_already_gmapped.add(match['genome'])
+    # with --kmer-presorting each sequence follows its own genome order
+    seq_orders = None
+    if kmer_settings and len(ranked_pangenome_genomes) > 1:
+        seq_orders = kmer_presort_genomes(
+            ranked_pangenome_genomes, kmer_settings, fasta_file,
+            ncores, reference_name, verbose=verbose_out)
 
+    # match all sequences in one batch
+    gmap_matches, searched_genomes = run_gmap_genomes(
+      ranked_pangenome_genomes,
+      gmap_exe, gmap_db,
+      fasta_file, 
+      min_identity, min_coverage,
+      ncores, 
+      temp_prefix, temp_path,
+      genomic,
+      reference_name,
+      hapIDranges,
+      hvcf_bed,
+      bedtools_exe,
+      min_coverage_range,
+      seq_orders=seq_orders,
+      max_paths=max_paths,
+      verbose=verbose_out)
 
     # print header
     print(f'#query\tref_chr\t\tref_start\tref_end\t\tref_strand\tgenome\t'
           'chr\tstart\tend\tstrand\tperc_ident\tperc_cover\tmultmaps\tgraph_ranges')
     
-    # Store main output line for each sequence
+    # Output rows of each sequence, one per GMAP match
     seq_output_lines = {}
     
     # compute graph coordinates for matched sequences
@@ -1450,8 +1761,6 @@ def process_sequences_serial(args):
 
         in_graph_rows = []
         out_graph_rows = []
-        in_graph_genomes = set()
-        out_graph_genomes = set()
 
         # work out prefix for output FASTA file for this sequence  
         f_prefix = f"{os.path.basename(args.graph_yaml).replace('.yaml','')}-{seqname}-{min_identity}-{min_coverage}"
@@ -1462,51 +1771,48 @@ def process_sequences_serial(args):
             # multmaps refers only to the genome shown in column 6
             mult_maps = 'Yes' if genome_match_counts.get(match['genome'], 0) > 1 else 'No'
 
-            if(match['genome'] == reference_name):
+            matched_coords = get_overlap_ranges(
+                match,
+                hapIDranges,
+                graph_pangenome_genomes,
+                hvcf_bed,
+                reference_name,
+                coverage=min_coverage_range/100,
+                mult_mappings=mult_maps,
+                aligner_tool=aligner_tool,
+                bedtools_path=bedtools_exe,
+                grep_path=grep_exe,
+                agc_path=agc_exe,
+                agc_db_path=agc_db,
+                gmap_path=gmap_exe,
+                minimap_path=minimap_exe,
+                ranked_genomes=ranked_pangenome_genomes,
+                min_identity=min_identity,
+                fasta_prefix=f_prefix if save_fasta else '',
+                temp_path=temp_path,
+                verbose=verbose_out)
 
-                matched_coords = get_overlap_ranges_reference(
-                    match,
-                    hapIDranges,
-                    graph_pangenome_genomes,
-                    hvcf_bed,
-                    coverage=min_coverage_range/100,
-                    mult_mappings=mult_maps,
-                    all_graph_matches=do_add_ranges,
-                    aligner_tool=aligner_tool,
-                    bedtools_path=bedtools_exe,
-                    grep_path=grep_exe,
-                    agc_path=agc_exe,
-                    agc_db_path=agc_db,
-                    gmap_path=gmap_exe,
-                    minimap_path=minimap_exe,
-                    fasta_prefix=f_prefix if save_fasta else '', 
-                    fasta_path=temp_path,
-                    ranked_genomes=ranked_pangenome_genomes,
-                    min_identity=min_identity,
-                    verbose=verbose_out)
-
-            else:
-                matched_coords = get_overlap_ranges_pangenome(
-                    match,
-                    hapIDranges,
-                    graph_pangenome_genomes,
-                    f"{hvcf_bed}/{match['genome']}.h.bed",
-                    hvcf_bed,
-                    coverage=min_coverage_range/100,
-                    mult_mappings=mult_maps,
-                    all_graph_matches=do_add_ranges,
-                    aligner_tool=aligner_tool,
-                    bedtools_path=bedtools_exe,
-                    grep_path=grep_exe,
-                    agc_path=agc_exe,
-                    agc_db_path=agc_db,
-                    gmap_path=gmap_exe,
-                    minimap_path=minimap_exe,
-                    fasta_prefix=f_prefix if save_fasta else '', 
-                    fasta_path=temp_path,
-                    ranked_genomes=ranked_pangenome_genomes,
-                    min_identity=min_identity,
-                    verbose=verbose_out)
+            if match['genome'] != reference_name:
+                # replace bounds of reference range with exact coords of query in reference
+                coords = matched_coords.split("\t")
+                if ref_refine and coords[0] != '.':
+                    # with --add_ranges the query was already aligned to the reference haplotype
+                    refined = None
+                    if do_add_ranges:
+                        refined = reference_hit_from_ranges(
+                            coords[-1], coords[0], int(coords[1]), int(coords[2]), reference_name)
+                        if refined and verbose_out:
+                            print(f"# INFO(process_sequences_serial): reference coords of {seqname} taken from graph_ranges")
+                    if not refined:
+                        refined = refine_reference_coords(
+                            match.get('sequence', ''),
+                            coords[0], int(coords[1]), int(coords[2]),
+                            reference_name, agc_exe, agc_db, minimap_exe,
+                            min_identity, min_coverage,
+                            genomic=genomic, temp_path=temp_path, verbose=verbose_out)
+                    if refined:
+                        coords[1], coords[2], coords[3] = str(refined[0]), str(refined[1]), refined[2]
+                        matched_coords = "\t".join(coords)
 
             outTSV = matched_coords.split("\t")
             matched_tail = "\t".join(outTSV[1:])
@@ -1532,35 +1838,18 @@ def process_sequences_serial(args):
                 row = "\t".join(parts)
                 
                 out_graph_rows.append(row)
-                out_graph_genomes.add(match['genome'])
             else:
                 in_graph_rows.append(row)
-                in_graph_genomes.add(match['genome'])
 
-        # Store main output line (prefer in_graph over out_graph)
-        if len(in_graph_rows) > 0:
-            seq_output_lines[seqname] = in_graph_rows[0]
-        elif len(out_graph_rows) > 0:
-            seq_output_lines[seqname] = out_graph_rows[0]
+        # all matches are reported, each in its own row: in-graph rows first (best GMAP match
+        # first), then matches without graph coordinates
+        if in_graph_rows or out_graph_rows:
+            seq_output_lines[seqname] = in_graph_rows + out_graph_rows
 
     # Post-processing: if force_ranges enabled, collect additional ranges with * marker
     force_ranges_results = {}  # {seqname: [range1*, range2*, ...]}
     
     if force_ranges and do_add_ranges and single_genome == '':
-        # Extract all genomes that appear in graph_ranges columns of already-output lines
-        genomes_in_graph_ranges = set()
-        
-        for seqname, output_line in seq_output_lines.items():
-            parts = output_line.split("\t")
-            if len(parts) > 13:  # Last column is graph_ranges
-                ranges_str = parts[-1]
-                if ranges_str and ranges_str != '.':
-                    for range_item in ranges_str.split(';'):
-                        if '@' in range_item:
-                            # Extract genome from "chr4H@genome:start-end(strand)"
-                            genome = range_item.split('@')[1].split(':')[0]
-                            genomes_in_graph_ranges.add(genome)
-        
         for seqname in gmap_matches:
             if not gmap_matches[seqname]:
                 continue
@@ -1570,31 +1859,28 @@ def process_sequences_serial(args):
                 continue
             
             force_ranges_results[seqname] = []
-            
-            # Case A: Handle genomes already searched by hierarchy but with no graph coordinates
-            # These have matches in gmap_matches but don't appear in graph_ranges output
-            already_searched_no_ranges = genomes_already_gmapped - genomes_in_graph_ranges
-            
-            for genome_to_check in sorted(already_searched_no_ranges):
-                # Find if this genome has a match in gmap_matches for this sequence
-                matching_result = None
-                for match in gmap_matches[seqname]:
-                    if match['genome'] == genome_to_check:
-                        matching_result = match
-                        break
-                
-                if matching_result:
-                    # Try to find graph coordinates for this existing match (don't re-run gmap)
-                    # This would require calling get_overlap_ranges_* functions
-                    # For now, just output the basic match range with * marker
-                    range_with_star = f"{matching_result['chrom']}@{genome_to_check}:{matching_result['start']}-{matching_result['end']}({matching_result['strand']})*"
-                    force_ranges_results[seqname].append(range_with_star)
-                    
-                    if verbose_out:
-                        print(f"# INFO(force_ranges): reusing match from {genome_to_check} for {seqname} (already searched, no graph coords)")
-            
-            # Case B: Search genomes never searched by hierarchy (not in genomes_already_gmapped)
-            never_searched = set(graph_pangenome_genomes) - genomes_already_gmapped - genomes_in_graph_ranges
+
+            # genomes in graph_ranges column of the output rows of this sequence
+            genomes_in_graph_ranges = set()
+            for output_line in seq_output_lines.get(seqname, []):
+                for range_item in output_line.split("\t")[-1].split(';'):
+                    if '@' in range_item:
+                        # Extract genome from "chr4H@genome:start-end(strand)"
+                        genomes_in_graph_ranges.add(range_item.split('@')[1].split(':')[0])
+
+            # Case A: genomes with a GMAP match for this sequence but absent from its graph_ranges:
+            # output the basic match range with * marker (don't re-run gmap)
+            genomes_with_match = {match['genome'] for match in gmap_matches[seqname]}
+            for genome_to_check in sorted(genomes_with_match - genomes_in_graph_ranges):
+                matching_result = next(m for m in gmap_matches[seqname] if m['genome'] == genome_to_check)
+                range_with_star = f"{matching_result['chrom']}@{genome_to_check}:{matching_result['start']}-{matching_result['end']}({matching_result['strand']})*"
+                force_ranges_results[seqname].append(range_with_star)
+
+                if verbose_out:
+                    print(f"# INFO(force_ranges): reusing match from {genome_to_check} for {seqname} (already searched, no graph coords)")
+
+            # Case B: search genomes not yet scanned with GMAP for this sequence
+            never_searched = set(graph_pangenome_genomes) - set(searched_genomes[seqname]) - genomes_in_graph_ranges
             
             if never_searched:
                 if verbose_out:
@@ -1646,37 +1932,21 @@ def process_sequences_serial(args):
                         except:
                             pass
     
-    # Print output lines with force_ranges appended to graph_ranges column
+    # Print output rows, force_ranges results appended to graph_ranges column of the 1st row
     for seqname in seq_output_lines:
-        output_line = seq_output_lines[seqname]
-        
-        # Append force_ranges results to graph_ranges column if any
-        if seqname in force_ranges_results and force_ranges_results[seqname]:
-            parts = output_line.split("\t")
-            # Last column is graph_ranges
-            if parts[-1] == '.':
-                parts[-1] = ";".join(force_ranges_results[seqname])
-            else:
-                parts[-1] = parts[-1] + ";" + ";".join(force_ranges_results[seqname])
-            output_line = "\t".join(parts)
-        
-        print(output_line)
+        for i, output_line in enumerate(seq_output_lines[seqname]):
+            if i == 0 and force_ranges_results.get(seqname):
+                parts = output_line.split("\t")
+                if parts[-1] == '.':
+                    parts[-1] = ";".join(force_ranges_results[seqname])
+                else:
+                    parts[-1] = parts[-1] + ";" + ";".join(force_ranges_results[seqname])
+                output_line = "\t".join(parts)
+            print(output_line)
 
 
 # %%
 if __name__ == "__main__":
-
-    import argparse
-    import subprocess
-    import os
-    from pathlib import Path
-    import sys
-    import re
-    import tempfile
-    import uuid
-    import time
-    import yaml
-    from version import __version__ , __versiondate__
 
     start_time = time.time()
     main()
