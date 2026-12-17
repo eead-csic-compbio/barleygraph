@@ -6,7 +6,7 @@
 # Returns 1-based reference-based coordinates of matched sequence
 # 
 # With --kmer-presorting, gmap hierarchically scans genomes sorted by k-mer similarity to each query,
-# meaning that the reference genome is not always visited first. 
+# meaning that the reference genome is not always visited first.
 #
 # J Sarria, B Contreras-Moreira
 # Copyright [2024-26] Estacion Experimental de Aula Dei-CSIC

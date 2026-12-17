@@ -16,8 +16,10 @@ For convenience, sequence mapping can also be done on the Barleymap Web app, [gr
 
 Inspired by [BARLEYMAP](https://barleymap.eead.csic.es),
 sequence alignments are performed with [GMAP](http://research-pub.gene.com/gmap), which supports both 
-genomic sequences and transcripts. The genome sequences making up a pangenome graph are scanned hierarchically starting with MorexV3; 
-the scan stops with the first match. GMAP matches and precomputed graph ranges are intersected with
+genomic sequences and transcripts. The genome sequences making up a pangenome graph are scanned hierarchically; 
+the scan stops with the first match. By default, the scan starts with the reference (MorexV3),
+but option --kmer-presorting changes this, starting with the genome most similar to the query 
+in terms of k-mer similarity. GMAP matches and precomputed graph ranges are intersected with
 [BEDTOOLS](https://bedtools.readthedocs.io/en/latest). Genome assembly compression and management are done with 
 [AGC](https://github.com/refresh-bio/agc).
 
@@ -122,6 +124,19 @@ In addition to BED files converted from the original hVCF, this command will pro
     BINDS="-v ${HOME}/datafiles/:/user -v ${HOME}/results:/results -v ${HOME}/graph_db:/graph_db"
     docker run -it ${BINDS} ghcr.io/eead-csic-compbio/barleygraph:latest align2graph ${YAML} /user/example.fa --add_ranges both
 
+    # save retrieved ranges in FASTA format
+    BINDS="-v ${HOME}/datafiles/:/user -v ${HOME}/results:/results -v ${HOME}/graph_db:/graph_db"
+    docker run -it ${BINDS} ghcr.io/eead-csic-compbio/barleygraph:latest align2graph ${YAML} /user/example.fa --add_ranges both --save_fasta
+
+    # scan only one genome
+    BINDS="-v ${HOME}/datafiles/:/user -v ${HOME}/results:/results -v ${HOME}/graph_db:/graph_db"
+    docker run -it ${BINDS} ghcr.io/eead-csic-compbio/barleygraph:latest align2graph ${YAML} /user/example.fa --add_ranges both --single_genome Igri
+
+    # pre-sort genome by k-mer similarity
+    BINDS="-v ${HOME}/datafiles/:/user -v ${HOME}/results:/results -v ${HOME}/graph_db:/graph_db"
+    docker run -it ${BINDS} ghcr.io/eead-csic-compbio/barleygraph:latest align2graph ${YAML} /user/example.fa --add_ranges both --kmer_presorting
+
+
 **9. Get citation**.
 
     docker run -it ghcr.io/eead-csic-compbio/barleygraph:latest citation
@@ -141,6 +156,7 @@ The next figures describe the `align2graph` algorithm:
 | `--bedtools_exe BEDTOOLS_EXE` | Path to bedtools executable, default: bedtools |
 | `--agc_exe AGC_EXE` | Path to agc executable, default: agc |
 | `--minimap_exe MINIMAP_EXE` | Path to minimap executable, default: minimap2 |
+| `--ropebwt3_exe ROPEBWT3_EXE` | Path to ropebwt3 executable, default: ropebwt3 |
 | `--cor COR` | Number of cores for gmap, default: 4 |
 | `--minident MINIDENT` | Min %identity of gmap matches, default: 98.0 |
 | `--mincover MINCOVER` | Min %coverage of gmap matches, default: 95.0 |
@@ -148,9 +164,15 @@ The next figures describe the `align2graph` algorithm:
 | `--single_genome SINGLE_GENOME` | Selected genome to be scanned with GMAP, must be part of graph, default: all genomes. Note that --add_ranges may not work properly with this option. |
 | `--verb` | Increase verbosity in output |
 | `--genomic` | Input sequences are genomic, turn off splicing |
+| `--save_fasta` | save sequences of aligned graph matches to FASTA file; filename is last element in ranges CSV, requires --add_ranges |
 | `--add_ranges {gmap,minimap,both}` | Add all pangenome ranges matching input sequences using specified tool (gmap, minimap, or both) |
 | `--force_ranges` | When no graph overlap is found, search across all genomes using gmap to find ranges |
-
+| `--kmer_presorting`| before GMAP, sort genomes for each query by k-mer similarity, using the ropebwt3 index of graph haplotypes (`phg rope-bwt-index`) given in the graph YAML with key ropebwt_fmd (prefix.fmd), default: off |
+|  `--kmer_mode {kmer,mem}` | only with --kmer-presorting: kmer scores genomes by shared sliding k-mers of the query (graded scores, slower); mem does it by maximal exact matches cover of the query (faster; only the genomes with the best, longest exact matches are scored, all other genomes keep the default order), default: mem |
+| `--kmer_step KMER_STEP` | kmer mode only: the query is cut into 31-mers starting every STEP bp (1 = every position), so a query of length L gives ~L/STEP k-mers, each one index lookup. Keep 1 for genes/cDNAs; use 5-20 for long genomic queries (tens-hundreds of kb) to run faster with a sampled score, default: 1 |
+| `--kmer_max_hits KMER_MAX_HITS`| k-mers with more hits are ignored as repetitive (ropebwt3 mem -p), default: 500 |
+| `--max_paths MAX_PATHS`| max number of GMAP alignments (copies) reported per query in each genome (gmap -n); each one is reported in its own row. Raise it for gene families with more copies, it is slower with --add_ranges, default: 5 |
+| `--no_ref_refine`| only with --kmer-presorting or --single_genome: for matches in non-reference genomes report bounds of the reference range, instead of exact coordinates from aligning the query to the reference haplotype of that range (minimap2) |
 
 If ```--add_ranges <mode>```is on, output will contain each genome coordinates where your query sequence is found. You may use either GMAP, minimap2 or both at once, increasing required time but also accuracy.
 
