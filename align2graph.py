@@ -1737,17 +1737,22 @@ def process_sequences_serial(args):
     json_bkfileg = f"_{os.path.basename(args.fasta_file)}-{os.path.basename(args.graph_yaml).replace('.yaml','.g.json')}"
 
     if args.resume_gmap:
-        if os.path.isfile(json_bkfilem):
-            gmap_matches = json.load(json_bkfilem)
-        else:
+        try:
+            jsonm = open(json_bkfilem, 'rb')
+        except OSError:
             print(f"# ERROR: cannot find previous{json_bkfilem}, re-run without --resume_gmap")
             sys.exit(-6)
 
-        if os.path.isfile(json_bkfileg):
-            searched_genomes = json.load(json_bkfileg)
-        else:
+        try:
+            jsong = open(json_bkfileg, 'rb')
+        except OSError:
             print(f"# ERROR: cannot find previous{json_bkfileg}, re-run without --resume_gmap")
             sys.exit(-7)
+
+        with jsonm:
+            gmap_matches = json.load(json_bkfilem)
+        with jsong:
+            searched_genomes = json.load(json_bkfileg)
 
     else:
         gmap_matches, searched_genomes = run_gmap_genomes(
