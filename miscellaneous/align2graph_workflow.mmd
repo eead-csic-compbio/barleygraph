@@ -1,87 +1,80 @@
 ---
 config:
   theme: base
+  themeCSS: 'foreignObject { overflow: visible; } code { font-family: "DejaVu Sans Mono", "Courier New", monospace; font-size: 21px; color: #334155; white-space: nowrap; } marker { overflow: visible; } .arrowMarkerPath { transform-origin: 10px 5px; transform: scale(1.7); } path#L_REF_D3_0, path#L_GMAP_NEXT_0 { marker-end: none !important; } .labelBkg { max-width: none !important; white-space: nowrap !important; width: auto !important; } .edgeLabel { font-size: 21px; }'
   themeVariables:
-    fontFamily: ''
-    fontSize: 15px
-    primaryColor: '#DBEAFE'
-    primaryTextColor: '#1e3a5f'
-    primaryBorderColor: '#3B82F6'
-    lineColor: '#64748B'
-    secondaryColor: '#FEF9C3'
-    tertiaryColor: '#F0FDF4'
+    fontFamily: 'Nimbus Sans, Arial, Helvetica, sans-serif'
+    fontSize: 25px
+    primaryTextColor: '#0F172A'
+    lineColor: '#475569'
     background: '#ffffff'
     clusterBkg: '#F8FAFC'
-    clusterBorder: '#CBD5E1'
+    clusterBorder: '#94A3B8'
     edgeLabelBackground: '#ffffff'
   flowchart:
-    curve: linear
-    padding: 20
-    nodeSpacing: 50
-    rankSpacing: 60
-    diagramPadding: 30
-  layout: fixed
+    curve: basis
+    htmlLabels: true
+    padding: 10
+    nodeSpacing: 30
+    rankSpacing: 38
+    diagramPadding: 10
+    wrappingWidth: 2000
 ---
 flowchart TD
-    FASTA(["Input FASTA<br/><i>single or multiple sequences</i>"]):::cIn
-
-    subgraph LOOP [" "]
-        direction TB
-        GMAP["GMAP<br/><i>VS single genome<br/> </i>"]:::cBio
-        FILTER["<i>identity ≥ --minident<br/>coverage ≥ --mincover</i>"]:::cBio
-        UNMAPPED{"Unmapped<br/>sequences?"}:::cWarn
-        NEXTG["Next genome<br/><i>(ranked by haplotype range count)</i>"]:::cAmber
-        GMAP --> FILTER --> UNMAPPED
-        UNMAPPED -- "Yes" --> NEXTG --> GMAP
+    subgraph SCAN [" "]
+        T1["Greedy genome scan"]:::cTitle
+        FASTA(["<b>Input FASTA</b>"]):::cIn
+        KMER["<b>k-mer presorting</b><br/><i>own genome order<br/>per query (ropebwt3)</i>"]:::cOpt
+        GMAP["<b>GMAP</b> vs. next genome<br/><i>≥ --minident, --mincover<br/>≤ --max_paths hits</i>"]:::cTool
+        D1{{"<b>hit found?</b>"}}:::cDec
+        D2{{"<b>unmapped sequences?</b>"}}:::cDec
+        D3{{"<b>all sequences in graph?</b><br/><i>each with a hit in a<br/>graph range (bedtools)</i>"}}:::cDec
+        NEXT["<b>next genome</b><br/><i>for queries still without<br/>a hit in a graph range</i>"]:::cStep
+        OUTROW["<b>out-of-graph hits</b><br/><i>No graph coords</i>"]:::cStep
+        T1 ~~~ FASTA
     end
 
-    MATCHED["genome coordinates<br/><i>chr · start · end · strand</i>"]:::cMatch
-    BEDTOOLS["bedtools intersect<br/><i>genome coords vs. pangenome ranges</i>"]:::cPurp
-    CHECK{"Graph coords<br/>found?"}:::cWarn
-
-    subgraph ADDRANGES [" "]
-        direction TB
-        EXTRACT["AGC getctg<br/><i>extract range sequences<br/>from pangenome genomes</i>"]:::cOrange
-
-        subgraph ALIGNER ["Range alignment [optional]"]
-            direction LR
-            GMAP2["pairwise<br/><i>GMAP</i>"]:::cBio
-            MM2["minimap2<br/><i>splice mode</i>"]:::cBio
-            BOTH["both<br/><i>→ keep larger hit count<br/>OR merge widest possible</i>"]:::cPurp
+    subgraph COORDS [" "]
+        T2["Graph coordinates, per in-range hit"]:::cTitle
+        REF["<b>reference range</b><br/><i>ref_chr, ref_start, ref_end</i>"]:::cStep
+        subgraph ADD [" "]
+            H1["<b>haplotype blocks of the range</b><br/><i>in every genome (.h.bed),<br/>cut with AGC</i>"]:::cAdd
+            H2["<b>align query to each block</b><br/><i>gmap / minimap2 / both,<br/>≥ --minident, non-overlapping hits</i>"]:::cAdd
+            H3["<b>graph_ranges</b> = aligned hits<br/><i>genomes = genome@chr:start-end</i><br/>--save_fasta<i>: + FASTA of them</i>"]:::cAdd
         end
-
-        SORT["Sort by haplotype<br/>range count"]:::cOrange
-        EXTRACT --> ALIGNER --> SORT
+        T2 ~~~ REF
     end
 
-    TSVR(["Output TSV<br/><i>with ranges</i>"]):::cOut
-    TSVN(["Output TSV<br/><i>without ranges</i>"]):::cPurp
-    RAWHITS(["Output raw hits<br/><i>genome · chr · coordinates</i>"]):::cDanger
-    EXAMPLE["query_name · ref_chr · ref_start · ref_end · ref_strand · genome · chr · start · end · strand · %identity · %coverage · multimaps · [graph_ranges]"]:::cMono
-    
-    ADDRNG{"--add_ranges<br/>enabled?"}:::cWarn
-    ADDRNG2{"--add_ranges<br/>enabled?"}:::cWarn
-    FASTA      --> LOOP
-    UNMAPPED   -- "No" --> MATCHED
-    MATCHED    --> BEDTOOLS
-    BEDTOOLS   --> CHECK
-    CHECK      -- "Yes" --> ADDRNG
-    ADDRNG     -- "Yes" --> EXTRACT
-    ADDRNG     -- "No" --> TSVN
-    CHECK      -- "No" --> ADDRNG2
-    ADDRNG2    -- "Yes" --> NEXTG
-    ADDRNG2    -- "No / all genomes exhausted" --> RAWHITS
-    SORT       --> TSVR
-    RAWHITS    --> TSVN
-    TSVR       --> EXAMPLE
-    TSVN       --> EXAMPLE
-    classDef cIn fill:#ECFDF5,stroke:#059669,color:#064E3B,font-weight:bold;
-    classDef cBio fill:#EFF6FF,stroke:#3B82F6,color:#1e3a5f;
-    classDef cWarn fill:#FEF9C3,stroke:#D97706,color:#333;
-    classDef cAmber fill:#FEF3C7,stroke:#D97706,color:#451A03;
-    classDef cMatch fill:#F0FDF4,stroke:#16A34A,color:#14532D,font-weight:bold;
-    classDef cPurp fill:#F5F3FF,stroke:#7C3AED,color:#1e1b4b;
-    classDef cOrange fill:#FFF7ED,stroke:#EA580C,color:#431407;
-    classDef cOut fill:#FDF4FF,stroke:#9333EA,color:#3b0764,font-weight:bold;
-    classDef cDanger fill:#FED5D5,stroke:#DC2626,color:#7F1D1D,font-weight:bold;
-    classDef cMono fill:#F8F8F8,stroke:#9E9E9E,color:#333,font-family:monospace;
+    TSV("<b>Output TSV</b><br/><code>query · ref_chr · ref_start · ref_end · ref_strand · genome · chr · start · end · strand · perc_ident · perc_cover · multmaps · graph_ranges</code>"):::cOut
+
+    %% block 1: scan
+    FASTA -. "--kmer_presorting" .-> KMER -. "kmer mem" .-> GMAP
+    FASTA -- "default: genomes<br/>ranked by range count" --> GMAP
+    GMAP <--> NEXT
+    GMAP --> D1
+    D1 -- "Yes" --> D2
+    D2 -- "No" --> D3
+    D1 -- "No" --> NEXT
+    D2 -- "Yes" --> NEXT
+    D3 -- "No" --> NEXT
+    NEXT -- "no genome left" --> OUTROW --> TSV
+
+    %% block 1 -> block 2
+    REF <-- "Yes" --> D3
+
+    %% block 2: graph coordinates
+    REF -. "--add_ranges gmap | minimap | both" .-> H1 -.-> H2 -.-> H3 -.-> TSV
+    REF -- "default: graph_ranges = ." --> TSV
+    GMAP -- "if --single_genome" --> REF
+
+    classDef cIn fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B;
+    classDef cTool fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1e3a5f;
+    classDef cDec fill:#FEF9C3,stroke:#CA8A04,stroke-width:2px,color:#422006;
+    classDef cStep fill:#F8FAFC,stroke:#64748B,stroke-width:2px,color:#0F172A;
+    classDef cOpt fill:#FFF7ED,stroke:#EA580C,stroke-width:2px,stroke-dasharray:8 5,color:#431407;
+    classDef cOut fill:#FDF4FF,stroke:#9333EA,stroke-width:2px,color:#3b0764;
+    classDef cTitle fill:transparent,stroke:transparent,color:#0F172A,font-weight:bold;
+    classDef cAdd fill:#FFF7ED,stroke:#EA580C,stroke-width:2px,color:#431407;
+    style ADD fill:#FFFBF5,stroke:#EA580C,stroke-width:2px,stroke-dasharray:8 5;
+    linkStyle 2,3,15,16,17,18 stroke:#EA580C,stroke-width:2px;
+    linkStyle 20 stroke-dasharray:8 5;
