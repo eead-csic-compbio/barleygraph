@@ -22,6 +22,7 @@ import tempfile
 import uuid
 import time
 import yaml
+import json
 from version import __version__ , __versiondate__
 
 # %%
@@ -315,7 +316,7 @@ def align_sequence_to_ranges(agc_path, agc_db_path, gmap_path,
         range_sequences = {n: ''.join(l) for n, l in range_lines.items()}
 
     except subprocess.CalledProcessError as e:
-        print(f'# ERROR(align_sequence_to_ranges): agc failed, return unchecked ranges')
+        print(f'# ERROR(align_sequence_to_ranges): agc failed ({command}), return unchecked ranges')
         return ";".join(agc_ranges)
 
     def keep_non_overlapping_ranges(range_results):
@@ -1483,6 +1484,12 @@ def main():
     )
 
     parser.add_argument(
+            "--resume_gmap",
+            action='store_true',
+            help="Use stored gmap results (.m.json & .g.json files); useful to resume from failed jobs, make sure same params where used though."
+    )
+
+    parser.add_argument(
         "--save_fasta",
         action='store_true',
         help="save sequences of aligned graph matches to FASTA file; filename is last element in ranges CSV, requires --add_ranges",
@@ -1673,6 +1680,7 @@ def process_sequences_serial(args):
     print(f"# minimum identity %: {min_identity}")
     print(f"# minimum coverage %: {min_coverage}")
     print(f"# minimum coverage range %: {min_coverage_range}")
+    print(f"# resume GMAP: {args.resume_gmap}")
     print(f"# add_ranges: {do_add_ranges} (Tool: {aligner_tool if do_add_ranges else 'None'}, save_fasta: {save_fasta if do_add_ranges else 'False'})")
     print(f"# force_ranges: {force_ranges}")
     print(f"# genomic: {genomic}")
@@ -1725,22 +1733,44 @@ def process_sequences_serial(args):
             ncores, reference_name, verbose=verbose_out)
 
     # match all sequences in one batch
-    gmap_matches, searched_genomes = run_gmap_genomes(
-      ranked_pangenome_genomes,
-      gmap_exe, gmap_db,
-      fasta_file, 
-      min_identity, min_coverage,
-      ncores, 
-      temp_prefix, temp_path,
-      genomic,
-      reference_name,
-      hapIDranges,
-      hvcf_bed,
-      bedtools_exe,
-      min_coverage_range,
-      seq_orders=seq_orders,
-      max_paths=max_paths,
-      verbose=verbose_out)
+    json_bkfilem = f"_{os.path.basename(args.fasta_file)}-{os.path.basename(args.graph_yaml).replace('.yaml','.m.json')}"
+    json_bkfileg = f"_{os.path.basename(args.fasta_file)}-{os.path.basename(args.graph_yaml).replace('.yaml','.g.json')}"
+
+    if args.resume_gmap:
+        if os.path.isfile(json_bkfilem):
+            gmap_matches = json.load(json_bkfilem)
+        else:
+            print(f"# ERROR: cannot find previous{json_bkfilem}, re-run without --resume_gmap")
+            sys.exit(-6)
+
+        if os.path.isfile(json_bkfileg):
+            searched_genomes = json.load(json_bkfileg)
+        else:
+            print(f"# ERROR: cannot find previous{json_bkfileg}, re-run without --resume_gmap")
+            sys.exit(-7)
+
+    else:
+        gmap_matches, searched_genomes = run_gmap_genomes(
+        ranked_pangenome_genomes,
+        gmap_exe, gmap_db,
+        fasta_file, 
+        min_identity, min_coverage,
+        ncores, 
+        temp_prefix, temp_path,
+        genomic,
+        reference_name,
+        hapIDranges,
+        hvcf_bed,
+        bedtools_exe,
+        min_coverage_range,
+        seq_orders=seq_orders,
+        max_paths=max_paths,
+        verbose=verbose_out)
+
+        with open(json_bkfilem, "w") as file: 
+            json.dump(gmap_matches, file)
+        with open(json_bkfileg, "w") as file: 
+            json.dump(searched_genomes, file)
 
     # print header
     print(f'#query\tref_chr\t\tref_start\tref_end\t\tref_strand\tgenome\t'
@@ -1944,6 +1974,12 @@ def process_sequences_serial(args):
                 output_line = "\t".join(parts)
             print(output_line)
 
+    # remove json files if job terminates
+    if os.path.isfile(json_bkfilem):
+        os.remove(json_bkfilem)
+    if os.path.isfile(json_bkfileg):
+        os.remove(json_bkfileg)
+    
 
 # %%
 if __name__ == "__main__":
