@@ -1750,9 +1750,9 @@ def process_sequences_serial(args):
             sys.exit(-7)
 
         with jsonm:
-            gmap_matches = json.load(json_bkfilem)
+            gmap_matches = json.load(jsonm)
         with jsong:
-            searched_genomes = json.load(json_bkfileg)
+            searched_genomes = json.load(jsong)
 
     else:
         gmap_matches, searched_genomes = run_gmap_genomes(
