@@ -1,7 +1,7 @@
 FROM anaconda/miniconda
 
 LABEL authors="Joan Sarria, Bruno Contreras Moreira"
-LABEL description="Container with align2graph and selected tools"
+LABEL description="Container with BARLEYGRAPH imputation and mapping tools, including align2graph"
 LABEL license="GPLv3"
 LABEL maintainers="compbio@eead.csic.es"
 LABEL org.opencontainers.image.source="https://github.com/eead-csic-compbio/barleygraph"
@@ -82,10 +82,12 @@ SHELL ["/bin/bash", "-c"]
 
 # Install and get phgtools utilities from Github using conda run
 RUN conda run -n phgv2.4 pip install git+https://github.com/jsarriaa/PHGv2Tools.git
+
 # Set it in path
 RUN echo '#!/bin/bash' > /barleygraph/phgtools && \
     echo 'exec /opt/miniconda3/envs/phgv2.4/bin/phgtools "$@"' >> /barleygraph/phgtools && \
     chmod +x /barleygraph/phgtools
+
 # Ensure writeable cache directory for phgtools
 ENV MPLCONFIGDIR=/tmp/matplotlib_cache
 ENV XDG_CACHE_HOME=/tmp/xdg_cache
