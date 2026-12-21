@@ -154,7 +154,6 @@ The next figures describe the `align2graph` algorithm:
 | :--- | :--- |
 | `--tmp_path TMP_PATH` | Path to writable folder for temporary files, default: /tmp |
 | `--bedtools_exe BEDTOOLS_EXE` | Path to bedtools executable, default: bedtools |
-| `--agc_exe AGC_EXE` | Path to agc executable, default: agc |
 | `--minimap_exe MINIMAP_EXE` | Path to minimap executable, default: minimap2 |
 | `--ropebwt3_exe ROPEBWT3_EXE` | Path to ropebwt3 executable, default: ropebwt3 |
 | `--cor COR` | Number of cores for gmap, default: 4 |
