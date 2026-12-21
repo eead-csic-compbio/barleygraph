@@ -9,7 +9,7 @@ dependencies:
   - anchorwave=1.2.5
   - bcftools
   - samtools
-  - bedtools
+  - bedtools>=2.30.0
   - agc=3.1
   - ropebwt3=3.8
   - minimap2=2.28
