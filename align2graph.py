@@ -23,6 +23,7 @@ import uuid
 import time
 import yaml
 import json
+from shutil import which
 from version import __version__ , __versiondate__
 
 # %%
@@ -48,6 +49,7 @@ def cached_grep(grep_path, key, path):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return tuple(result.stdout.splitlines())
 
+# this could be replaced with appropriate functions in https://pyranges1.readthedocs.io
 @functools.lru_cache(maxsize=CACHE_SIZE)
 def cached_bedtools_intersect(command, interval):
     """Runs a `bedtools intersect ... -b stdin` command with interval (chrom<TAB>start<TAB>end) as
@@ -844,7 +846,7 @@ def get_overlap_ranges(gmap_match, hapIDranges, genomes, bed_folder_path, refere
             match_tsv = no_ref_tsv
 
     except subprocess.CalledProcessError as e:
-        print(f'# ERROR(get_overlap_ranges): {e.cmd} failed: {e.stderr}')
+        print(f'# ERROR(get_overlap_ranges): {e.cmd} failed: {e.stderr} input: {match_interval}')
 
     # Only return graph ranges if add_ranges was requested
     if is_reference:
@@ -1437,12 +1439,6 @@ def main():
     )
 
     parser.add_argument(
-        "--agc_exe",
-        default='agc',
-        help=f"path to agc executable, default: agc"
-    )
-
-    parser.add_argument(
         "--minimap_exe",
         default='minimap2',
         help=f"path to minimap executable, default: minimap2"
@@ -1593,6 +1589,7 @@ def process_sequences_serial(args):
             hapIDtable  = config['hapIDtable']
             hapIDranges = config['hapIDranges']
             gmap_exe = config['gmap_exe']
+            agc_exe = config['agc_exe']
             ropebwt_fmd = config['ropebwt_fmd']
 
             try:
@@ -1611,7 +1608,6 @@ def process_sequences_serial(args):
 
     # get other optional params
     bedtools_exe  = args.bedtools_exe
-    agc_exe       = args.agc_exe
     minimap_exe   = args.minimap_exe
     ropebwt3_exe  = args.ropebwt3_exe
     ncores        = int(args.cor)
@@ -1671,7 +1667,28 @@ def process_sequences_serial(args):
 
     ######################################################
 
-    gmap_version = check_gmap_version(gmap_exe)
+    # check system binaries 
+    if which(gmap_exe) is not None:
+        gmap_version = check_gmap_version(gmap_exe)
+    else: 
+        print(f"# ERROR: cannot run {gmap_exe}, please correct {args.graph_yaml}")
+        sys.exit(-5)
+
+    if which(agc_exe) is None:
+        print(f"# ERROR: cannot run {agc_exe}, please correct {args.graph_yaml}")
+        sys.exit(-6)
+
+    if which(bedtools_exe) is None:
+        print(f"# ERROR: cannot run {bedtools_exe}, please set --bedtools_exe")
+        sys.exit(-7)
+
+    if which(minimap_exe) is None:
+        print(f"# ERROR: cannot run {minimap_exe}, please set --minimap_exe")
+        sys.exit(-8)
+
+    if kmer_settings and which(ropebwt3_exe) is None:
+            print(f"# ERROR: cannot run {ropebwt3_exe}, please set --ropebwt3_exe")
+            sys.exit(-9)
 
     print(f"# version: {__version__} {__versiondate__}")
     print(f"# GMAP version: {gmap_version}")
@@ -1718,7 +1735,7 @@ def process_sequences_serial(args):
         gmap_index_file = f"{gmap_db}/{genome}/{genome}.ref153positions"        
         if not os.path.isfile(gmap_index_file):
             print(f"# ERROR: missing GMAP index for {genome}, please index")
-            sys.exit(-5)
+            sys.exit(-10)
 
     graph_pangenome_genomes = genomes_from_graph(hapIDranges)   
     
@@ -1741,13 +1758,13 @@ def process_sequences_serial(args):
             jsonm = open(json_bkfilem, 'rb')
         except OSError:
             print(f"# ERROR: cannot find previous{json_bkfilem}, re-run without --resume_gmap")
-            sys.exit(-6)
+            sys.exit(-11)
 
         try:
             jsong = open(json_bkfileg, 'rb')
         except OSError:
             print(f"# ERROR: cannot find previous{json_bkfileg}, re-run without --resume_gmap")
-            sys.exit(-7)
+            sys.exit(-12)
 
         with jsonm:
             gmap_matches = json.load(jsonm)
@@ -1797,9 +1814,11 @@ def process_sequences_serial(args):
         in_graph_rows = []
         out_graph_rows = []
 
-        # work out prefix for output FASTA file for this sequence  
-        f_prefix = f"{os.path.basename(args.graph_yaml).replace('.yaml','')}-{seqname}-{min_identity}-{min_coverage}"
-        f_prefix = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', f_prefix)
+        # work out prefix for output FASTA file for this sequence
+        f_prefix = ''
+        if save_fasta:
+            f_prefix = f"{os.path.basename(args.graph_yaml).replace('.yaml','')}-{seqname}-{min_identity}-{min_coverage}"
+            f_prefix = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', f_prefix)
 
         for match in gmap_matches[seqname]:
 
@@ -1823,7 +1842,7 @@ def process_sequences_serial(args):
                 minimap_path=minimap_exe,
                 ranked_genomes=ranked_pangenome_genomes,
                 min_identity=min_identity,
-                fasta_prefix=f_prefix if save_fasta else '',
+                fasta_prefix=f_prefix,
                 temp_path=temp_path,
                 verbose=verbose_out)
 
