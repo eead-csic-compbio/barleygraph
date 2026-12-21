@@ -690,9 +690,9 @@ def hapID_genomes(hapIDranges_lines, genomes):
     return keys
 
 
-def padded_agc_ranges(keys, bed_folder_path, grep_path='grep'):
+def padded_agc_ranges(keys, bed_folder_path, grep_path='grep', min_padding=MIN_PADDING_DEFAULT):
     """Takes dictionary of hapIDs and genomes (see hapID_genomes) and looks up the blocks of each
-    hapID in <genome>.h.bed. Blocks are padded (PADDING_PERCENT_DEFAULT, min MIN_PADDING_DEFAULT bp)
+    hapID in <genome>.h.bed. Blocks are padded (PADDING_PERCENT_DEFAULT, min min_padding bp)
     so that queries longer than short blocks (e.g. UTRs) are not clipped at block ends.
     Returns sorted list of non-nested agc ranges like chr4H@Du_Li_Huang:605310496-605441755."""
     agc_ranges = set()
@@ -703,7 +703,7 @@ def padded_agc_ranges(keys, bed_folder_path, grep_path='grep'):
                 if len(bed_data) > 4:
                     bstart = int(bed_data[1])
                     bend = int(bed_data[2])
-                    padding = max(int((bend - bstart) * PADDING_PERCENT_DEFAULT), MIN_PADDING_DEFAULT)
+                    padding = max(int((bend - bstart) * PADDING_PERCENT_DEFAULT), min_padding)
                     agc_ranges.add(f'{bed_data[0]}@{genome}:{max(0, bstart - padding)}-{bend + padding}')
     
     return filter_nested_agc_ranges(sorted(agc_ranges))
@@ -719,7 +719,8 @@ def get_overlap_ranges(gmap_match, hapIDranges, genomes, bed_folder_path, refere
                        min_identity=0.0,
                        fasta_prefix='',
                        temp_path='/tmp/',
-                       verbose=False):
+                       verbose=False,
+                       min_padding=MIN_PADDING_DEFAULT):
     """Retrieves PHG keys for ranges overlapping gmap match, in the reference (hapIDranges) or in
     other pangenome assembly (<genome>.h.bed, sorted ranges extracted from PHG .h.vcf.gz files).
     Passed coverage is used to intersect ranges and match. Overlap does not consider strandness.
@@ -793,7 +794,7 @@ def get_overlap_ranges(gmap_match, hapIDranges, genomes, bed_folder_path, refere
             else:
                 keys = hapID_genomes(cached_grep(grep_path, feature[4], hapIDranges), genomes)
 
-            agc_ranges = padded_agc_ranges(keys, bed_folder_path, grep_path)
+            agc_ranges = padded_agc_ranges(keys, bed_folder_path, grep_path, min_padding)
             if not agc_ranges:
                 continue
 
@@ -1346,14 +1347,15 @@ def reference_hit_from_ranges(graph_ranges, ref_chr, ref_start, ref_end, referen
 def refine_reference_coords(sequence, ref_chr, ref_start, ref_end, reference_name,
                             agc_path, agc_db_path, minimap_path,
                             min_identity, min_coverage,
-                            genomic=False, temp_path='/tmp/', verbose=False):
+                            genomic=False, temp_path='/tmp/', verbose=False,
+                            min_padding=MIN_PADDING_DEFAULT):
     """Aligns query to the reference haplotype of a graph range to get exact coordinates.
     The range (BED, 0-based start) is padded, cut from AGC and aligned with minimap2
     (-x splice, or -x asm20 for genomic queries). The best alignment must reach
     min identity and coverage (%), as GMAP matches do.
     Returns tuple (start, end, strand) with 1-based reference coordinates, or None."""
 
-    padding = max(int((ref_end - ref_start) * PADDING_PERCENT_DEFAULT), MIN_PADDING_DEFAULT)
+    padding = max(int((ref_end - ref_start) * PADDING_PERCENT_DEFAULT), min_padding)
     agc_start = max(0, ref_start - padding)
     agc_end = ref_end + padding
     agc_range = f"{ref_chr}@{reference_name}:{agc_start}-{agc_end}"
@@ -1550,6 +1552,12 @@ def main():
              f'it is slower with --add_ranges, default: {MAX_PATHS_DEFAULT}'
     )
 
+    parser.add_argument('--min_range_padding',
+        type=int, default=MIN_PADDING_DEFAULT,
+        help='minimum padding (bp) added to each side of graph ranges cut for alignment '
+             f'(--add_ranges and reference refinement), default: {MIN_PADDING_DEFAULT}'
+    )
+
     parser.add_argument('--no_ref_refine',
         action='store_true',
         help='only with --kmer-presorting or --single_genome: for matches in non-reference genomes report bounds of the '
@@ -1619,6 +1627,7 @@ def process_sequences_serial(args):
     genomic       = args.genomic
     kmer_mode     = args.kmer_mode
     max_paths     = args.max_paths
+    min_padding   = args.min_range_padding
     if max_paths < 1:
         print("# ERROR: --max_paths must be >= 1")
         sys.exit(-2)
@@ -1702,6 +1711,7 @@ def process_sequences_serial(args):
     print(f"# force_ranges: {force_ranges}")
     print(f"# genomic: {genomic}")
     print(f"# max_paths: {max_paths}")
+    print(f"# min_range_padding: {min_padding}")
     if kmer_settings:
         mode_desc = (f"mode mem, min MEM {KMER_SIZE_DEFAULT}" if kmer_mode == 'mem'
                      else f"mode kmer, k={KMER_SIZE_DEFAULT}, step {args.kmer_step}")
@@ -1844,7 +1854,8 @@ def process_sequences_serial(args):
                 min_identity=min_identity,
                 fasta_prefix=f_prefix,
                 temp_path=temp_path,
-                verbose=verbose_out)
+                verbose=verbose_out,
+                min_padding=min_padding)
 
             if match['genome'] != reference_name:
                 # replace bounds of reference range with exact coords of query in reference
@@ -1863,7 +1874,8 @@ def process_sequences_serial(args):
                             coords[0], int(coords[1]), int(coords[2]),
                             reference_name, agc_exe, agc_db, minimap_exe,
                             min_identity, min_coverage,
-                            genomic=genomic, temp_path=temp_path, verbose=verbose_out)
+                            genomic=genomic, temp_path=temp_path, verbose=verbose_out,
+                            min_padding=min_padding)
                     if refined:
                         coords[1], coords[2], coords[3] = str(refined[0]), str(refined[1]), refined[2]
                         matched_coords = "\t".join(coords)
