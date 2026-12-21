@@ -167,6 +167,7 @@ The next figures describe the `align2graph` algorithm:
 | `--add_ranges {gmap,minimap,both}` | Add all pangenome ranges matching input sequences using specified tool (gmap, minimap, or both) |
 | `--force_ranges` | When no graph overlap is found, search across all genomes using gmap to find ranges |
 | `--kmer_presorting`| before GMAP, sort genomes for each query by k-mer similarity, using the ropebwt3 index of graph haplotypes (`phg rope-bwt-index`) given in the graph YAML with key ropebwt_fmd (prefix.fmd), default: off |
+| `--min_range_padding MIN_RANGE_PADDING`| minimum padding (bp) added to each side of graph ranges cut for alignment (--add_ranges and reference refinement); each range is padded by 5% of its length or this value, whichever is larger. Raise it (e.g. 2000) if query ends are clipped at range boundaries, default: 1000 |
 |  `--kmer_mode {kmer,mem}` | only with --kmer-presorting: kmer scores genomes by shared sliding k-mers of the query (graded scores, slower); mem does it by maximal exact matches cover of the query (faster; only the genomes with the best, longest exact matches are scored, all other genomes keep the default order), default: mem |
 | `--kmer_step KMER_STEP` | kmer mode only: the query is cut into 31-mers starting every STEP bp (1 = every position), so a query of length L gives ~L/STEP k-mers, each one index lookup. Keep 1 for genes/cDNAs; use 5-20 for long genomic queries (tens-hundreds of kb) to run faster with a sampled score, default: 1 |
 | `--kmer_max_hits KMER_MAX_HITS`| k-mers with more hits are ignored as repetitive (ropebwt3 mem -p), default: 500 |
@@ -174,6 +175,9 @@ The next figures describe the `align2graph` algorithm:
 | `--no_ref_refine`| only with --kmer-presorting or --single_genome: for matches in non-reference genomes report bounds of the reference range, instead of exact coordinates from aligning the query to the reference haplotype of that range (minimap2) |
 
 If ```--add_ranges <mode>```is on, output will contain each genome coordinates where your query sequence is found. You may use either GMAP, minimap2 or both at once, increasing required time but also accuracy.
+
+Before aligning, each graph range is padded on both sides by 5% of its length or `--min_range_padding` bp (default 1000), whichever is larger, so that queries extending beyond short ranges (e.g. UTRs) are not clipped. This rescues genes which edges are cut exact by MorexV3 annotation, and other genome alignments may contain few other bps that may be lost (see out mapping pangenes benchmark). Too long padding may induce errors by pulling copies in tandem of similar genes, so inducing mapping mistakes.
+
 
 The parameters of a mapping run are included in the header as # comments.
 The mapping results are in TSV format with the following columns:
