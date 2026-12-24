@@ -200,6 +200,7 @@ def valid_matches(gff_file, genome_name, query_sequences, min_identity, min_cove
                                     matches[seqname] = []
                                     
                                 matches[seqname].append({
+                                    'query':seqname,
                                     'genome':genome_name,
                                     'sequence':query_sequences.get(seqname, ''),
                                     'ident':identity,
@@ -690,22 +691,30 @@ def hapID_genomes(hapIDranges_lines, genomes):
     return keys
 
 
-def padded_agc_ranges(keys, bed_folder_path, grep_path='grep', min_padding=MIN_PADDING_DEFAULT):
+def padded_agc_ranges(keys, bed_folder_path, grep_path='grep', min_padding=MIN_PADDING_DEFAULT, query=''):
     """Takes dictionary of hapIDs and genomes (see hapID_genomes) and looks up the blocks of each
     hapID in <genome>.h.bed. Blocks are padded (PADDING_PERCENT_DEFAULT, min min_padding bp)
     so that queries longer than short blocks (e.g. UTRs) are not clipped at block ends.
     Returns sorted list of non-nested agc ranges like chr4H@Du_Li_Huang:605310496-605441755."""
     agc_ranges = set()
+    unplaced = set()
     for k in keys:
         for genome in keys[k]:
             for b in cached_grep(grep_path, k, f"{bed_folder_path}/{genome}.h.bed"):
                 bed_data = b.split("\t")
-                if len(bed_data) > 4:
+                if len(bed_data) > 4 and not re.match(r"chr\d", bed_data[0]):   # skip scaffolds, only chrX blocks (avoid errors in Pan76)
+                    unplaced.add(f'{genome} ({bed_data[0]}:{bed_data[1]}-{bed_data[2]})')
+                elif len(bed_data) > 4:
                     bstart = int(bed_data[1])
                     bend = int(bed_data[2])
                     padding = max(int((bend - bstart) * PADDING_PERCENT_DEFAULT), min_padding)
                     agc_ranges.add(f'{bed_data[0]}@{genome}:{max(0, bstart - padding)}-{bend + padding}')
     
+    if unplaced:
+        print(f"# WARN(padded_agc_ranges): {query} overlaps a graph range with haplotypes outside chromosomes, "
+              f"not aligned nor reported in graph_ranges: {', '.join(sorted(unplaced))}. "
+              f"These genomes might still have the sequence, please check manually")
+
     return filter_nested_agc_ranges(sorted(agc_ranges))
 
 
@@ -794,7 +803,8 @@ def get_overlap_ranges(gmap_match, hapIDranges, genomes, bed_folder_path, refere
             else:
                 keys = hapID_genomes(cached_grep(grep_path, feature[4], hapIDranges), genomes)
 
-            agc_ranges = padded_agc_ranges(keys, bed_folder_path, grep_path, min_padding)
+            agc_ranges = padded_agc_ranges(keys, bed_folder_path, grep_path, min_padding,
+                                           query=gmap_match.get('query', ''))
             if not agc_ranges:
                 continue
 
