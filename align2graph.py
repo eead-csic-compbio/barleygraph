@@ -711,9 +711,9 @@ def padded_agc_ranges(keys, bed_folder_path, grep_path='grep', min_padding=MIN_P
                     agc_ranges.add(f'{bed_data[0]}@{genome}:{max(0, bstart - padding)}-{bend + padding}')
     
     if unplaced:
-        print(f"# WARN(padded_agc_ranges): {query} overlaps a graph range with haplotypes outside chromosomes, "
-              f"not aligned nor reported in graph_ranges: {', '.join(sorted(unplaced))}. "
-              f"These genomes might still have the sequence, please check manually")
+        print(f"# WARN(padded_agc_ranges): {query} overlaps a graph range with haplotypes outside chromosomes (unplaced contigs), "
+              f"not aligned but reported in graph_ranges: {', '.join(sorted(unplaced))}. "
+              f"These genomes might still have the sequence, please check manually. (--force_ranges or --single_genome does not work with unplaced contigs, so would not fix it).")
 
     return filter_nested_agc_ranges(sorted(agc_ranges))
 
